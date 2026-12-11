@@ -1,0 +1,165 @@
+// Automatic transcript (optional): the mics are mixed, cut into ≤30 s pieces at quiet moments (so no word is
+// split), resampled to 16 kHz and sent to the speech recognizer (transcribe-worker.js). Words come back with
+// their own timings. Progress is kept, so it can be stopped and picked up later.
+import { Emitter, clamp, r3 } from "./util.js";
+import { ENV_HOP } from "./media.js";
+
+export const MODELS = [
+  { id: "onnx-community/whisper-tiny.en_timestamped", label: "Fast", note: "English · 40 MB download · less accurate", en: true },
+  { id: "onnx-community/whisper-base.en_timestamped", label: "Balanced", note: "English · 80 MB download", en: true, def: true },
+  { id: "onnx-community/whisper-small.en_timestamped", label: "Most accurate", note: "English · 250 MB download · slower", en: true },
+  { id: "onnx-community/whisper-base_timestamped", label: "Other languages", note: "80 MB download", en: false },
+];
+
+/**
+ * Pieces of at most `max` seconds that end in the quietest 200 ms found between `min` and `max`.
+ * env: loudness (10 ms frames) of all mics together. -> [[a, b, speech]] (speech = share of loud frames)
+ */
+export function planWindows(env, duration, { from = 0, min = 18, max = 29.5, thr = 0 } = {}) {
+  const out = [];
+  let t = from;
+  const F = (x) => Math.floor(x / ENV_HOP);
+  while (t < duration - 0.3) {
+    let b;
+    if (t + max >= duration) b = duration;
+    else {
+      const w = 20;                                     // 200 ms
+      let best = t + max, bv = Infinity;
+      for (let f = F(t + min); f + w < F(t + max); f++) {
+        let s = 0;
+        for (let k = f; k < f + w; k++) s += env[k] || 0;
+        if (s < bv) { bv = s; best = (f + w / 2) * ENV_HOP; }
+      }
+      b = best;
+    }
+    let loud = 0, n = 0;
+    for (let f = F(t); f < F(b); f++) { n++; if ((env[f] || 0) > thr) loud++; }
+    out.push([r3(t), r3(b), n ? loud / n : 0]);
+    t = b;
+  }
+  return out;
+}
+
+/** box-filtered downsample (good enough for speech recognition) */
+export function to16k(x, sr) {
+  const r = sr / 16000;
+  const n = Math.floor(x.length / r);
+  const out = new Float32Array(n);
+  const half = Math.max(0.5, r / 2);
+  for (let i = 0; i < n; i++) {
+    const c = i * r, a = Math.max(0, Math.floor(c - half)), b = Math.min(x.length, Math.ceil(c + half));
+    let s = 0;
+    for (let k = a; k < b; k++) s += x[k];
+    out[i] = s / Math.max(1, b - a);
+  }
+  return out;
+}
+
+/** recognizer "chunks" -> words with absolute times */
+export function chunksToWords(chunks, offset, winLen) {
+  const words = [];
+  for (const c of chunks) {
+    const text = String(c.text || "").trim();
+    if (!text) continue;
+    let [s, e] = c.timestamp || [];
+    if (!Number.isFinite(s)) continue;
+    if (!Number.isFinite(e)) e = s + 0.3;
+    s = clamp(s, 0, winLen); e = clamp(Math.max(e, s + 0.02), 0, winLen + 0.5);
+    for (const [k, part] of text.split(/\s+/).entries()) {       // rare: a "word" with a space inside
+      const n = text.split(/\s+/).length;
+      const ps = s + ((e - s) * k) / n, pe = s + ((e - s) * (k + 1)) / n;
+      words.push({ w: part, s: r3(offset + ps), e: r3(offset + pe), src: "local" });
+    }
+  }
+  return words;
+}
+
+export class LocalTranscriber extends Emitter {
+  /** mics: [{src, offset}], env: combined loudness, thr: speech threshold of env */
+  constructor({ mics, env, thr, duration }) {
+    super();
+    this.mics = mics; this.env = env; this.thr = thr; this.duration = duration;
+    this.worker = null;
+    this.running = false;
+  }
+
+  /** state: {model, words, next (seconds done), windows} - continues from state.next */
+  async start({ model, gpu = false, language = "", state }) {
+    if (this.running) return;
+    this.running = true;
+    this.stopped = false;
+    const st = state;
+    st.model = model; st.words ||= []; st.next ||= 0; st.started ||= Date.now();
+    const device = gpu && "gpu" in navigator ? "webgpu" : "wasm";
+    const dtype = device === "webgpu" ? { encoder_model: "fp32", decoder_model_merged: "q4" } : "q8";
+    st.device = device;
+    this.emit("status", { phase: "loading", text: "Getting the speech recognizer ready…" });
+    this.worker = new Worker(new URL("./transcribe-worker.js", import.meta.url), { type: "module" });
+    const pending = new Map();
+    let seq = 0;
+    const ready = new Promise((res, rej) => {
+      this.worker.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === "download") this.emit("status", { phase: "download", loaded: m.loaded, total: m.total, text: m.total ? `Downloading the speech recognizer… ${Math.round((m.loaded / m.total) * 100)}%` : "Downloading the speech recognizer…" });
+        else if (m.type === "downloaded") this.emit("status", { phase: "downloaded", ms: m.ms, bytes: m.bytes, text: "Download complete. Starting…" });
+        else if (m.type === "note") this.emit("note", m.message, m.detail);
+        else if (m.type === "ready") res();
+        else if (m.type === "result" || m.type === "error") {
+          const p = pending.get(m.id);
+          if (p) { pending.delete(m.id); m.type === "result" ? p.res(m) : p.rej(new Error(m.message)); }
+          else if (m.type === "error") rej(new Error(m.message));
+        }
+      };
+      this.worker.onerror = (e) => rej(new Error(e.message || "worker failed"));
+    });
+    const run = (audio) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); this.worker.postMessage({ type: "run", id, audio, language }, [audio.buffer]); });
+    try {
+      this.worker.postMessage({ type: "load", model, device, dtype });
+      await ready;
+      this.emit("status", { phase: "run", text: "Transcribing…" });
+      const wins = planWindows(this.env, this.duration, { from: st.next, thr: this.thr });
+      const t0 = performance.now(), done0 = st.next;
+      for (const [a, b, speech] of wins) {
+        if (this.stopped) break;
+        if (speech < 0.02) { st.next = b; this.emit("progress", { done: b, total: this.duration, words: st.words.length }); continue; }
+        const audio = await this.mix(a, b);
+        const res = await run(audio);
+        if (this.stopped) break;
+        const ws = chunksToWords(res.chunks, a, b - a);
+        st.words.push(...ws);
+        st.next = b;
+        const rate = (b - done0) / ((performance.now() - t0) / 1000);
+        this.emit("progress", { done: b, total: this.duration, words: st.words.length, rate, eta: (this.duration - b) / Math.max(0.01, rate), added: ws });
+      }
+      st.done = st.next >= this.duration - 0.31;
+      if (st.done) st.finished = Date.now();
+      this.emit("finished", { done: st.done, stopped: this.stopped });
+    } catch (err) {
+      this.emit("failed", err);
+    } finally {
+      this.running = false;
+      this.worker?.terminate();
+      this.worker = null;
+    }
+  }
+
+  stop() { this.stopped = true; }
+
+  /** all mics summed for raw [a,b] -> 16 kHz mono */
+  async mix(a, b) {
+    let mix = null, sr = 0;
+    for (const m of this.mics) {
+      const s = m.src;
+      const s0 = Math.round((a - (m.offset || 0)) * s.sr), s1 = Math.round((b - (m.offset || 0)) * s.sr);
+      const pcm = await s.readRaw(Math.max(0, s0), Math.max(0, s1));
+      if (!mix) { mix = new Float32Array(s1 - s0); sr = s.sr; }
+      const shift = Math.max(0, -s0), g = m.gain || 1;
+      if (s.sr === sr) for (let i = 0; i < pcm.length && i + shift < mix.length; i++) mix[i + shift] += pcm[i] * g;
+      else { const r = s.sr / sr; for (let i = shift; i < mix.length; i++) mix[i] += (pcm[Math.floor((i - shift) * r)] || 0) * g; }
+    }
+    let peak = 0;
+    for (let i = 0; i < mix.length; i++) { const v = Math.abs(mix[i]); if (v > peak) peak = v; }
+    if (peak > 0.98) { const g = 0.98 / peak; for (let i = 0; i < mix.length; i++) mix[i] *= g; }
+    return to16k(mix, sr);
+  }
+}
