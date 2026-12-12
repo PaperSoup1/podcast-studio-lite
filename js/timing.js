@@ -1,7 +1,7 @@
 // What the mic tracks tell us about the transcript: who is talking, and where it is quiet.
 // env = RMS loudness per 10 ms frame (one Float32Array per mic track).
 //
-// An imported transcript (.srt / .vtt) only has a time range per line; the words inside a line get times shared
+// An imported transcript (.srt / .vtt / text) mostly has a time range per line; the words inside a line get times shared
 // out by word length (srt.js). Moving those word times onto the loudness was tried and measured on a full episode
 // against exact word times: cuts of whole lines came out clean less often (39% vs 57%), because loudness has no
 // reliable gaps between words. So the line times are kept as they are, and the mics are used only for what they

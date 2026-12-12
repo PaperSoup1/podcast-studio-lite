@@ -1,6 +1,6 @@
 // The app's name and version: shown on screen and written into every file the app exports.
 export const APP_NAME = "Podcast Studio Lite";
-export const APP_VERSION = "1.0.0";
+export const APP_VERSION = "1.2.0";
 
 /** an anonymous id for this browser (no name, no address): tells two people's project files apart */
 export function deviceId() {

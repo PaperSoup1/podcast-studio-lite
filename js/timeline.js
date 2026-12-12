@@ -17,6 +17,15 @@ const C = {
   red: "#ff4d5e", yellow: "#ffc93c", orange: "#ff9f43", blue: "#4da3ff", green: "#5ffd44", teal: "#3dd9c1", purple: "#a48bff",
 };
 
+/** a word as it fits in `room` pixels: whole, shortened with "…" (3 letters at least), or not at all */
+function fitText(g, s, room) {
+  const w = g.measureText(s).width;
+  if (w <= room) return s;
+  let n = Math.floor((s.length * room) / w);
+  while (n >= 3 && g.measureText(s.slice(0, n) + "…").width > room) n--;
+  return n >= 3 ? s.slice(0, n) + "…" : "";
+}
+
 export class Timeline {
   constructor(app, root) {
     this.app = app;
@@ -125,12 +134,15 @@ export class Timeline {
       const db = h("button.mini" + (t.db ? ".on" : ""), { title: "Loudness view: makes quiet sounds like breaths and clicks easy to see", onclick: () => { t.db = !t.db; db.classList.toggle("on", t.db); this.requestDraw(); } }, "dB");
       const meter = h("div.meter", h("div.meter-fill"));
       L.meter = meter.firstChild;
-      const quiet = (t.norm || 1) > 1.5 ? h("span.lane-kind.quiet", { title: `A quiet recording: its waveform is shown ${Math.round(t.norm)}× bigger so you can see it. How it sounds is set by the volume below.` }, `wave ×${Math.round(t.norm)}`) : h("span.lane-kind", "mic");
+      const quiet = (t.norm || 1) > 1.5 ? h("span.lane-kind.quiet", { title: `A quiet recording: its waveform is shown ${Math.round(t.norm)}× bigger so you can see it. How it sounds is set by the volume below.` }, `wave ×${Math.round(t.norm)}`)
+        : t.takes ? h("span.lane-kind", { title: `This recording stopped and started again: ${t.parts.length} takes, each where it happened. Right-click a take to move it.` }, `${t.parts.length} takes`) : h("span.lane-kind", "mic");
       body = [h("div.lane-title", h("span.dot", { style: { background: L.color } }), h("span.lane-name", L.label), quiet),
         h("div.lane-ctrls", m, s, amp, db), h("div.lane-vol", vol, volLabel, autoTag), meter];
     } else if (L.kind === "cam") {
+      const n = L.group?.cams.length || 1;
+      const sub = [n > 1 ? `${n} takes` : "", A.camGroups.length > 1 ? "line = in the video" : ""].filter(Boolean).join(" · ");
       body = [h("div.lane-title", h("span.dot", { style: { background: L.color } }), h("span.lane-name", L.label), h("span.lane-kind", "camera")),
-        A.cams.length > 1 ? h("div.lane-sub", { title: "The colored line along the top shows when this camera is in the video (yellow: chosen by hand)" }, "line = in the video") : null];
+        sub ? h("div.lane-sub", { title: [n > 1 ? `This camera stopped and started again: ${n} takes, each where it happened.` : "", A.camGroups.length > 1 ? "The colored line along the top shows when this camera is in the video (yellow: chosen by hand)." : ""].filter(Boolean).join(" ") }, sub) : null];
     } else {
       body = [h("div.lane-title", h("span.lane-name", "Words"), h("span.lane-kind", L.sub || ""))];
     }
@@ -271,33 +283,51 @@ export class Timeline {
 
   drawCam(g, L, d0, d1) {
     const A = this.app;
-    const th = A.thumbs.get(L.id);
+    const cams = L.group?.cams || [L.ref];
     const tw = Math.max(16, ((L.h - 6) * 16) / 9);
     const need = tw / this.pps;
     const q = THUMB_Q.find((x) => x >= need) || THUMB_Q[THUMB_Q.length - 1];
-    if (th) {
-      const start = Math.floor(d0 / q) * q;
-      for (let d = start; d < d1 + q; d += q) {
-        const raw = this.toRaw(d);
-        const bm = th.get(raw - (L.ref.offset || 0), Math.max(q, 1 / 24));
-        const x = this.x(d);
-        const w = Math.min(tw, q * this.pps) - 1;
-        if (bm) g.drawImage(bm, x, L.y + 4, w, L.h - 7);
-        else { g.fillStyle = "#222428"; g.fillRect(x, L.y + 4, w, L.h - 7); }
-      }
+    const takeAt = (raw) => cams.find((c) => raw >= c.offset - 0.02 && raw < c.offset + (c.duration || Infinity)) || (cams.length === 1 ? cams[0] : null);
+    const start = Math.floor(d0 / q) * q;
+    for (let d = start; d < d1 + q; d += q) {
+      const raw = this.toRaw(d), c = takeAt(raw);
+      if (!c) continue;                                     // between takes: no picture
+      const th = A.thumbs.get(c.id);
+      if (!th) continue;
+      const bm = th.get(raw - (c.offset || 0), Math.max(q, 1 / 24));
+      const x = this.x(d);
+      const w = Math.min(tw, q * this.pps) - 1;
+      if (bm) g.drawImage(bm, x, L.y + 4, w, L.h - 7);
+      else { g.fillStyle = "#222428"; g.fillRect(x, L.y + 4, w, L.h - 7); }
     }
+    if (cams.length > 1) this.drawTakeMarks(g, L, cams.map((c) => ({ a: c.offset, b: c.offset + (c.duration || 0) })));
     // the line along the top: when this camera is in the video (yellow where it was chosen by hand)
-    if (A.cams.length > 1) {
+    if (A.camGroups.length > 1) {
+      const ids = new Set(cams.map((c) => c.id));
       for (const p of this.pieces(d0, d1)) {
         const step = Math.max(0.05, 2 / this.pps);
         for (let r = p.rawA; r < p.rawB; r += step) {
-          const c = A.camChoice(r);
-          if (c !== L.id && c !== "both") continue;
+          if (!A.camsAt(r).some((id) => ids.has(id))) continue;
           g.fillStyle = camAt([], A.edit.cams, r).override ? C.yellow : L.color;
           g.fillRect(this.x(p.outA + (r - p.rawA)), L.y, Math.max(1, step * this.pps + 0.5), 3);
         }
       }
     }
+  }
+
+  /** where each take of a lane starts ("take 2"), and the gaps between takes (nothing was recorded there) */
+  drawTakeMarks(g, L, spans) {
+    const sorted = [...spans].sort((x, y) => x.a - y.a);
+    let prev = 0;
+    sorted.forEach((s, k) => {
+      for (const [xa, xb] of this.rawSpanToX(prev, s.a)) { g.fillStyle = "rgba(10,10,12,.6)"; g.fillRect(xa, L.y, xb - xa, L.h); }
+      prev = Math.max(prev, s.b);
+      for (const [xa] of this.rawSpanToX(s.a, s.a + 0.001)) {
+        g.fillStyle = "rgba(255,255,255,.55)"; g.fillRect(Math.round(xa), L.y, 1, L.h);
+        this.label(g, `take ${k + 1}`, xa + 4, L.y + L.h - 5, "rgba(255,255,255,.7)");
+      }
+    });
+    for (const [xa, xb] of this.rawSpanToX(prev, this.app.duration)) { g.fillStyle = "rgba(10,10,12,.6)"; g.fillRect(xa, L.y, xb - xa, L.h); }
   }
 
   drawWords(g, L, d0, d1) {
@@ -320,9 +350,9 @@ export class Timeline {
         g.fillRect(xa + 0.5, L.y + 3, Math.max(1, xb - xa - 1), L.h - 7);
         const s = sg.get(i);
         if (s && !cut) { g.fillStyle = A.edit.sugg[s.sid]?.d === "keep" ? "rgba(139,143,152,.6)" : C.orange; g.fillRect(xa + 0.5, L.y + L.h - 6, Math.max(1, xb - xa - 1), 2); }
-        if (xb - xa > 14) {
-          const f = fx.get(i);
-          const txt = f ? f.to : w.w;
+        const f = xb - xa > 14 ? fx.get(i) : null;
+        const txt = xb - xa > 14 ? fitText(g, f ? f.to : w.w, xb - xa - 5) : "";
+        if (txt) {
           g.fillStyle = cut ? "rgba(255,77,94,.8)" : f ? C.green : part ? C.orange : C.text;
           g.save(); g.beginPath(); g.rect(xa + 2, L.y, xb - xa - 4, L.h); g.clip();
           g.fillText(txt, xa + 3, L.y + L.h / 2 - 1);
@@ -338,7 +368,7 @@ export class Timeline {
     const pk = A.peaks.get(t.id), src = t.src;
     const mid = L.y + L.h / 2, half = L.h / 2 - 3;
     g.fillStyle = "rgba(255,255,255,.05)"; g.fillRect(0, mid, this.W, 1);
-    if (!pk) { this.label(g, A.peaksProgress?.[t.id] != null ? `reading sound… ${Math.round(A.peaksProgress[t.id] * 100)}%` : "reading sound…", 8, mid + 4, C.dim); return; }
+    if (!pk) { this.label(g, t.peaksFailed ? "couldn't read this sound" : A.peaksProgress?.[t.id] != null ? `reading sound… ${Math.round(A.peaksProgress[t.id] * 100)}%` : "reading sound…", 8, mid + 4, t.peaksFailed ? C.red : C.dim); return; }
     const sr = pk.sr, amp = (t.amp || 1) * (t.norm || 1), dbm = !!t.db, off = t.offset || 0;
     const scale = (v) => {
       if (dbm) { const a = Math.abs(v); const y = a < 1e-3 ? 0 : Math.max(0, (20 * Math.log10(a) + 60) / 60); return Math.sign(v) * Math.min(1, y * (amp > 1 ? Math.min(1.6, 1 + (amp - 1) * 0.1) : 1)); }
@@ -413,6 +443,7 @@ export class Timeline {
         if (xb - xa > 60) this.label(g, "Muted", xa + 5, L.y + 13, C.yellow);
       }
     }
+    if (t.takes) this.drawTakeMarks(g, L, t.parts.map((p) => ({ a: p.offset, b: p.offset + p.src.duration })));
     if (t.mute || (A.mics.some((x) => x.solo) && !t.solo)) { g.fillStyle = "rgba(17,18,20,.55)"; g.fillRect(0, L.y, this.W, L.h); }
   }
 
@@ -794,7 +825,7 @@ export class Timeline {
     if (ht.kind === "cut" || ht.kind === "cut-edge" || ht.kind === "join") {
       const c = A.edit.cuts.find((x) => x.id === ht.id);
       if (c) s = `Cut ${fmtTime(c.a, { dec: 2 })} – ${fmtTime(c.b, { dec: 2 })} (${fmtDur(c.b - c.a)}) · ${c.via === "text" ? "from the transcript" : c.via === "suggest" ? "suggestion" : "timeline"}${c.n ? " · fine-tuned" : ""}<br><span class=dim>${ht.kind === "cut-edge" ? "drag to move this edge" : "double-click to fine-tune"}</span>`;
-    } else if (ht.kind === "mute" || ht.kind === "mute-edge") s = "This mic is muted here (the other keeps playing)<br><span class=dim>drag the edges · right-click to unmute</span>";
+    } else if (ht.kind === "mute" || ht.kind === "mute-edge") s = `This mic is muted here (${A.mics.length > 2 ? "the others keep" : "the other keeps"} playing)<br><span class=dim>drag the edges · right-click to unmute</span>`;
     else if (ht.kind === "word") { const w = A.words()[ht.i]; s = `“${A.fixMap().get(ht.i)?.to || w.w}” ${fmtTime(w.s, { dec: 2 })} – ${fmtTime(w.e, { dec: 2 })}${w.src === "est" ? " <span class=dim>(estimated timing)</span>" : ""}`; }
     if (!s) { this.tip.classList.add("hidden"); return; }
     this.tip.innerHTML = s;
@@ -820,18 +851,39 @@ export class Timeline {
       items.push({ label: "Bring back", hint: key("restore"), run: () => A.cmd.restoreSelection("timeline-menu") });
       items.push({ label: "Play", hint: key("playSel"), run: () => A.cmd.playSelection() });
       for (const t of A.mics) items.push({ label: `Mute ${t.label}'s mic here`, run: () => A.cmd.muteSelection(t.id, "timeline-menu") });
-      if (A.cams.length > 1) {
+      if (A.camGroups.length > 1) {
         items.push("-", { header: "Camera here" });
         items.push({ label: "Auto (whoever talks)", run: () => A.cmd.setCam("auto", "timeline-menu") });
         items.push({ label: "Side by side", run: () => A.cmd.setCam("both", "timeline-menu") });
-        for (const c of A.cams) items.push({ label: c.label, run: () => A.cmd.setCam(c.id, "timeline-menu") });
+        for (const c of A.camGroups) items.push({ label: c.label, run: () => A.cmd.setCam(c.id, "timeline-menu") });
         if (A.edit.cams.some((c) => c.b > A.sel.a && c.a < A.sel.b)) items.push({ label: "Use the whole-video setting", run: () => A.cmd.setCam("default", "timeline-menu") });
       }
       items.push("-");
     }
     items.push({ label: "Split here", hint: key("split"), run: () => { A.seek(ht.raw, "menu"); A.cmd.split("timeline-menu"); } });
     items.push({ label: "Add a note here…", hint: key("note"), run: () => { A.seek(ht.raw, "menu"); A.cmd.addNote("timeline-menu"); } });
-    if (ht.lane?.kind === "mic") items.push({ label: `Line up ${ht.lane.label}'s mic with the video…`, run: () => A.cmd.nudgeTrack(ht.lane.ref) });
+    const sign = (o) => (o ? `${o > 0 ? "+" : "−"}${Math.abs(o) >= 60 ? fmtTime(Math.abs(o), { dec: 1 }) : `${Math.abs(o).toFixed(2)} s`}` : "");
+    const nearest = (list, a, b) => list.reduce((best, x) => { const d = ht.raw < a(x) ? a(x) - ht.raw : ht.raw > b(x) ? ht.raw - b(x) : 0; return !best || d < best.d ? { x, d } : best; }, null)?.x;
+    if (ht.lane?.kind === "cam") {
+      // the take under the pointer (or the nearest one)
+      const cams = ht.lane.group?.cams || [ht.lane.ref];
+      const c = nearest(cams, (x) => x.offset, (x) => x.offset + (x.duration || 0)) || ht.lane.ref;
+      const tk = A.takeName(c.file);
+      items.push("-", { label: `Line up ${c.label}'s camera${tk ? ` (${tk})` : ""} with the sound`, run: () => A.syncCameras({ only: c.id }) });
+      items.push({ label: `Move ${c.label}'s camera${tk ? ` (${tk})` : ""} in time…`, hint: sign(c.offset), run: () => A.cmd.nudgeCam(c) });
+    }
+    if (ht.lane?.kind === "mic") {
+      const t = ht.lane.ref;
+      if (t.takes) {
+        const p = nearest(t.parts, (x) => x.offset, (x) => x.offset + x.src.duration);
+        items.push("-", { label: `Move ${t.label}'s ${A.takeName(p.file)} in time…`, hint: sign(p.offset), run: () => A.cmd.nudgeTrack(t, p) });
+        items.push({ label: `Place ${t.label}'s takes again (from the conversation)`, run: () => A.arrangeTakes({ only: t.id }) });
+      } else {
+        const p = t.parts?.[0];
+        const what = p?.fromVideo ? "video" : p && A.partners.get(p.file) ? "recording" : "mic";
+        items.push("-", { label: `Move ${ht.lane.label}'s ${what} in time…`, hint: sign(t.offset), run: () => A.cmd.nudgeTrack(t) });
+      }
+    }
     menu(at, items);
   }
 }

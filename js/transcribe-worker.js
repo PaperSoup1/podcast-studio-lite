@@ -5,11 +5,17 @@ const TF_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dis
 let asr = null;
 let multilingual = false;
 
+/** a failed download says so in plain words (the details stay in the console) */
+const DOWNLOAD = "The speech recognizer couldn't be downloaded. Check the internet connection and try again.";
+const plain = (err) => { const s = String(err?.message || err); return /fetch|network|load failed|locate file|404|503/i.test(s) ? DOWNLOAD : s; };
+
 self.onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === "load") {
-      const { pipeline, env } = await import(TF_URL);
+      let tf;
+      try { tf = await import(TF_URL); } catch (err) { console.warn(err); throw new Error(DOWNLOAD); }
+      const { pipeline, env } = tf;
       env.allowLocalModels = false;
       // download progress over all files; "downloaded" once every file has arrived (the recognizer then still
       // needs a moment to start, which used to look like a stuck download)
@@ -57,6 +63,7 @@ self.onmessage = async (e) => {
       self.postMessage({ type: "result", id: m.id, chunks: out.chunks || [], text: out.text || "" });
     }
   } catch (err) {
-    self.postMessage({ type: "error", id: m.id, message: String(err?.message || err) });
+    console.warn(err);
+    self.postMessage({ type: "error", id: m.id, message: plain(err) });
   }
 };

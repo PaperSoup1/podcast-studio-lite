@@ -1,6 +1,6 @@
 # The project file (`.md`)
 
-Applies to Podcast Studio Lite 1.0.0 · format `podcast-studio-lite/edit-log`, version 1
+Applies to Podcast Studio Lite 1.1.0 · format `podcast-studio-lite/edit-log`, version 1 (1.1.0 only added fields)
 
 The project file holds one edit and its full history. You get it from the finished screen after an export, or from
 Export ▸ Captions & text ▸ Project file. Drop it back into the app together with the same recordings to continue
@@ -40,11 +40,13 @@ Times are **seconds on the original (uncut) timeline** unless a field name says 
 | `files` | `[{name, size, lastModified, kind: video / audio / subs, person, duration}]` |
 | `people` | `[{name, color}]`; the index is the person number used elsewhere |
 | `duration`, `edited`, `fps` | original length, edited length, video frame rate |
-| `tracks` | mics: `[{id, label, person, file, gainDb, autoDb, trimDb, speechDb, offset, sr}]`. `gainDb` is the total volume change: `autoDb` (automatic levelling) plus `trimDb` (the mic's slider). `speechDb` is the measured loudness of the speech, `offset` the sync shift in seconds |
-| `cams` | `[{id, label, person, file, offset}]` |
+| `tracks` | mics: `[{id, label, person, file, gainDb, autoDb, trimDb, speechDb, offset, sr, parts}]`. `gainDb` is the total volume change: `autoDb` (automatic levelling) plus `trimDb` (the mic's slider). `speechDb` is the measured loudness of the speech, `offset` the sync shift in seconds. `parts` (1.2.0 and later) is only there for a lane of takes (a recording that stopped and started again): `[{file, offset, duration, fromVideo}]`, each take's file and where it starts on the timeline; `file` is then the first take's and `offset` is 0 |
+| `cams` | `[{id, label, person, lane, file, offset, duration}]`. `offset` is where the camera sits in time, in seconds: its own time 0 plays at `offset` on the timeline (positive = it was started after the sound). Set when the app lines the cameras up with the sound, or by hand. `lane` (1.2.0 and later) is the camera lane the file is in: the takes of one camera share a lane, named by the id of its first camera; `edit.camMode` and `edit.cams` refer to lanes |
+| `sync` | the automatic lining up (1.1.0 and later), or `null`: `{at, cams: {id: {lag, r, z, ratio, overlap, sure, applied, undone}}}`. `lag` is the shift found (seconds), `r` the correlation of the two loudness curves at that shift, `z` and `ratio` how clearly it beat every other shift, `sure` whether that was clear enough to act on, `applied` whether the camera was moved (false when it was already in place), `undone` when the move was undone; `none: true` when the camera had no sound to compare. The newest check of each camera is kept |
+| `arranged` | placing the takes in time (1.2.0 and later), or `null`: `{at, mics: {id: [{file, offset, how, snap, sure, r, undone}]}}`. `how` is `sound` (matched to the other mics' sound), `turns` (matched to who speaks when, and the transcript) or `order` (couldn't tell: after the take before it, in file-name order); `snap` says whether it was put at the `start`, the `end` or right `after` the take before; `r` is the match found |
 | `transcripts.uploaded` | the imported transcript: `{name, cues, cueList, fit, words}`; `cueList` rows are `[start, end, text, speaker]` |
 | `transcripts.local` | the automatic transcript: `{model, device, done, words}` |
-| `wordFormat` | `words` rows are `[start_ms, end_ms, word, speaker, timing]`. Timing: `e` shared out over the caption line's time, `r` taken from the automatic transcript, `i` in between, `l` automatic transcript, `f` fitted (older versions) |
+| `wordFormat` | `words` rows are `[start_ms, end_ms, word, speaker, timing]`. Timing: `e` shared out over the caption line's time, `w` the imported transcript's own word times (1.2.0 and later), `r` taken from the automatic transcript, `i` in between, `l` automatic transcript, `f` fitted (older versions) |
 | `active` | the transcript that word numbers refer to: `"uploaded"` or `"local"` |
 | `edit` | the edit itself (below) |
 | `suggestionFormat`, `suggestions` | rows `[first word, last word, kind, decision, how it was decided, start_ms, end_ms, prior]`; the decision is `cut`, `keep` or `open` (never decided) |
@@ -65,7 +67,7 @@ Times are **seconds on the original (uncut) timeline** unless a field name says 
 - `mutes`: `[{id, track, a, b, via}]`: one mic silenced for a stretch.
 - `fixes`: `[{id, t, i0, i1, from, to, s, via, all, of}]`: spelling fixes on word ranges; `of` points to the fix
   that a "fix every copy" came from.
-- `camMode`: the camera for the whole video: `"auto"` (whoever is talking), `"both"` (side by side) or a camera id.
+- `camMode`: the camera for the whole video: `"auto"` (whoever is talking), `"both"` (everyone side by side) or a camera lane id.
 - `cams`: `[{id, a, b, cam}]`: parts with a camera picked by hand (`cam` is `"auto"`, `"both"` or a camera id).
 - `splits` (times), `notes` (`[{id, t, text}]`), `sugg` (`{sid: {d: keep / cut, via, at}}`).
 
@@ -81,7 +83,9 @@ Each event is `{s, t, k, …}`: `s` the sitting number, `t` ms since that sittin
   `refine-play` (through the cut, original, removed part), `refine-zoom`, `refine-loop`, `refine-autoplay`, `xf`,
   `refine-close` (result, time spent, moves, plays, total edge change)
 - **mics and cameras:** `mute`, `unmute`, `mute-edge`, `mic-mute` and `mic-solo` (listening only), `gain`,
-  `auto-volume`, `volume-migrated`, `offset`, `cam`, `cam-mode`
+  `auto-volume`, `volume-migrated`, `offset` (a file moved in time by hand; `take: true` when a take moved with the
+  video recorded with it), `sync` and `sync-undo` (lining up the cameras with the sound), `arrange` and
+  `arrange-undo` (placing takes in time), `cam`, `cam-mode`
 - **words:** `fix-open`, `fix`, `fix-cancel`, `sugg` (`d`: cut / keep / reopen), `sugg-panel`, `find`, `tab`,
   `note`, `import-transcript`, `align`, `fit`
 - **playback:** `play`, `pause`, `seek`, `scrub`, `goto-cut`, `mode`, `rate`, `ended`, `glitch`, `follow`

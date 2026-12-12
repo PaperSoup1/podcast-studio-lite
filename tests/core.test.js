@@ -266,3 +266,96 @@ Deno.test("people's names from file names", async () => {
   assertEquals(personFromName("app_jo_smith_raw-video-cfr_proxy.mp4"), "jo smith");   // "<app>_<person>_raw-…" names
   assertEquals(personFromName("app_sam_raw-audio_room_123.wav"), "sam");
 });
+
+Deno.test("time shifts typed by a person", async () => {
+  const { parseShift, fmtShift } = await import("../js/util.js");
+  assertEquals(parseShift("1200"), 1.2);
+  assertEquals(parseShift("-850 ms"), -0.85);
+  assertEquals(parseShift("1.5 s"), 1.5);
+  assertEquals(parseShift("+2,5s"), 2.5);
+  assertEquals(parseShift("−3 sec"), -3);
+  assertEquals(parseShift("abc"), null);
+  assertEquals(parseShift("22:42.9"), 1362.9);
+  assertEquals(parseShift("1:05:00"), 3900);
+  assertEquals(parseShift("-0:01,5"), -1.5);
+  assertEquals(parseShift("75:00"), 4500);
+  assertEquals(parseShift("1:2:3:4"), null);
+  assertEquals(parseShift(""), null);
+  assertEquals(fmtShift(3.2), "3.20 s");
+  assertEquals(fmtShift(-0.85), "850 ms");
+  assertEquals(fmtShift(42.25), "42.3 s");
+});
+
+Deno.test("projects from the earliest builds open with everything linked", async () => {
+  const { renameOldTranscriptKey, uploadedOf } = await import("../js/compat.js");
+  const words = [{ w: "hi" }];
+  const S = {
+    transcripts: { first: { name: "a.srt", words }, local: null }, activeT: "first",
+    edit: { fixes: [{ t: "first", i0: 0, i1: 0 }, { t: "local", i0: 1, i1: 1 }], cuts: [{ src: { t: "first" }, sid: "first:filler:3-3" }, { sid: "local:pause:5-6" }],
+      sugg: { "first:filler:3-3": { d: "cut" }, "local:um:1-1": { d: "keep" } } },
+  };
+  renameOldTranscriptKey(S);
+  assertEquals(S.transcripts.uploaded.words, words);
+  assert(!("first" in S.transcripts));
+  assertEquals(S.activeT, "uploaded");
+  assertEquals(S.edit.fixes.map((f) => f.t), ["uploaded", "local"]);
+  assertEquals(S.edit.cuts.map((c) => c.sid), ["uploaded:filler:3-3", "local:pause:5-6"]);
+  assertEquals(S.edit.cuts[0].src.t, "uploaded");
+  assertEquals(Object.keys(S.edit.sugg).sort(), ["local:um:1-1", "uploaded:filler:3-3"]);
+  // today's projects are left alone
+  const now = { transcripts: { uploaded: { words }, local: null }, activeT: "local", edit: { fixes: [{ t: "uploaded" }], cuts: [], sugg: {} } };
+  renameOldTranscriptKey(now);
+  assertEquals(now.activeT, "local");
+  assertEquals(now.edit.fixes[0].t, "uploaded");
+  assertEquals(uploadedOf({ other: { words } }).words, words);
+  assertEquals(uploadedOf({ uploaded: { words: [] } }).words, []);
+  assertEquals(uploadedOf({ local: { words } }), null);
+});
+
+Deno.test("transcripts as they come: automatic captions that roll, lost empty lines, times without decimals, speaker marks", () => {
+  const cut = (t) => parseSubtitles(t).map((c) => [c.a, c.b, c.text]);
+  const yt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:00.280 --> 00:00:02.270 align:start position:0%\n \nso<00:00:00.640><c> today</c><00:00:00.880><c> we're</c>\n\n" +
+    "00:00:02.270 --> 00:00:02.280 align:start position:0%\nso today we're\n \n\n00:00:02.280 --> 00:00:04.990 align:start position:0%\nso today we're\ngoing<00:00:02.800><c> to</c>\n";
+  assertEquals(cut(yt), [[0.28, 2.27, "so today we're"], [2.28, 4.99, "going to"]]);
+  // captions that roll without word times: the repeated line goes, a word said twice stays
+  assertEquals(cut("1\n00:00:01,000 --> 00:00:02,000\nfirst line\n\n2\n00:00:02,000 --> 00:00:03,000\nfirst line\nsecond line\n\n3\n00:00:03,000 --> 00:00:04,000\nYeah.\n\n4\n00:00:04,000 --> 00:00:05,000\nYeah.\n").map((c) => c[2]), ["first line", "second line", "Yeah.", "Yeah."]);
+  assertEquals(cut("1\n00:00:01,000 --> 00:00:02,000\nOne\n2\n00:00:02,000 --> 00:00:03\nTwo\nmore\n3\n00:00:03.5 --> 00:00:04,000\nThree\n"), [[1, 2, "One"], [2, 3, "Two more"], [3.5, 4, "Three"]]);
+  assertEquals(cut("1\n00:00:01,000 --> 00:00:02,000\n- Hi there.\n- Hello.\n   \n2\n00:00:02,000 --> 00:00:03,000\n>> Next\n"), [[1, 2, "Hi there. Hello."], [2, 3, "Next"]]);
+  const ass = parseSubtitles("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.50,0:00:03.25,Default,Sam,0,0,0,,Hello, there\\Nfriend\nComment: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,not spoken\n");
+  assertEquals(ass.map((c) => [c.a, c.b, c.text, c.spk]), [[1.5, 3.25, "Hello, there friend", "Sam"]]);
+});
+
+Deno.test("transcripts from transcription tools: JSON lines or words (word times kept), text with times, not chapter lists", () => {
+  const P = (x) => parseSubtitles(typeof x === "string" ? x : JSON.stringify(x));
+  // words with their own times, in milliseconds, with speakers: lines that keep every word's time
+  const ms = P({ words: [{ text: "Hello", start: 500, end: 900, speaker: "A" }, { text: "there.", start: 950, end: 1400, speaker: "A" }, { text: "Hi!", start: 2100, end: 2400, speaker: "B" }] });
+  assertEquals(ms.map((c) => [c.a, c.b, c.text, c.spk]), [[0.5, 1.4, "Hello there.", "Speaker A"], [2.1, 2.4, "Hi!", "Speaker B"]]);
+  const words = cuesToWords(ms);
+  assertEquals(words.map((w) => [w.w, w.s, w.e, w.src]), [["Hello", 0.5, 0.9, "word"], ["there.", 0.95, 1.4, "word"], ["Hi!", 2.1, 2.4, "word"]]);
+  // lines with words inside (the words win), seconds; punctuation with no time sticks to its word; a word with no
+  // time goes between its neighbours
+  const seg = P({ segments: [{ start: 0.5, end: 3, text: " Back in 1990.", speaker: "SPEAKER_00", words: [{ word: " Back", start: 0.5, end: 0.7 }, { word: " in", start: 0.75, end: 0.85 }, { word: " 1990" }, { word: "." }, { word: " We", start: 1.8, end: 1.9 }] }] });
+  assertEquals(seg.map((c) => c.text), ["Back in 1990.", "We"]);
+  assertEquals(seg[0].spk, "Speaker 1");
+  const w2 = cuesToWords(seg);
+  assert(w2[2].s >= 0.85 && w2[2].e <= 1.8, `untimed word at ${w2[2].s}-${w2[2].e}`);
+  // seconds as text, nested under "alternatives"
+  assertEquals(P({ results: { items: [{ start_time: "0.5", end_time: "0.9", alternatives: [{ content: "Hello" }] }, { alternatives: [{ content: "." }] }, { start_time: "2.1", end_time: "2.4", alternatives: [{ content: "Hi" }] }] } }).map((c) => c.text), ["Hello.", "Hi"]);
+  // whole seconds stay seconds
+  assertEquals(P({ segments: [{ start: 0, end: 4, text: "one two" }, { start: 1200, end: 1205, text: "three four" }] }).map((c) => c.a), [0, 1200]);
+  // a JSON file with no transcript in it, and text that only starts with a bracket
+  assertEquals(P({ project: { name: "x" }, list: [1, 2] }), []);
+  const line = (k, who, text) => `[00:00:${String(k * 7).padStart(2, "0")}] ${who}: ${text}`;
+  const txt = [line(1, "Sam", "Welcome back to the show, today we have a very special guest with us."), line(2, "Jo", "Thanks for having me, it is great to finally be here with you."), line(3, "Sam", "So tell us how it all started for you, back at the very beginning.")].join("\n");
+  const tt = P(txt);
+  assertEquals(tt.map((c) => [c.a, c.spk]), [[7, "Sam"], [14, "Jo"], [21, "Sam"]]);
+  assertEquals(tt[1].b, 21);
+  // names above or beside the time, text below
+  const otter = "Sam Porter  0:05\nWelcome back to the show, today we have a very special guest with us.\n\nJo Lane  0:12\nThanks for having me, it is great to be here. We started at 10:30 that day.\n";
+  assertEquals(P(otter).map((c) => [c.a, c.b, c.spk]), [[5, 12, "Sam Porter"], [12, P(otter)[1].b, "Jo Lane"]]);
+  assert(P(otter)[1].text.endsWith("10:30 that day."));
+  const above = "Sam Porter\n00:00:05\nWelcome back to the show, today we have a very special guest with us.\n\nJo Lane\n00:00:12\nThanks for having me, it is great to finally be here with you all.\n";
+  assertEquals(P(above).map((c) => c.spk), ["Sam Porter", "Jo Lane"]);
+  // chapters in show notes are not a transcript
+  assertEquals(P("00:00 Intro\n02:15 How we met\n10:40 The big move to the city\n25:00 What comes next\n41:30 Goodbye\n"), []);
+});

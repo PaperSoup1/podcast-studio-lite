@@ -1,6 +1,6 @@
 # Podcast Studio Lite
 
-**Version 1.0.0** · [What's new](CHANGELOG.md)
+**Version 1.2.0** · [What's new](CHANGELOG.md)
 
 A podcast editor that runs in your browser. Drop in the recording, cut by the words in the transcript, fine-tune
 every cut by ear, balance the voices, and export the finished video with captions. Your files never leave your
@@ -10,13 +10,27 @@ computer: there is no upload and no account.
 
 | | |
 |---|---|
-| Video | up to 2 cameras (one per person): `.mp4`, `.mov`, `.webm` |
-| Audio | up to 2 mic recordings (one per person): `.wav` is best; `.m4a`, `.mp3`, `.flac` work |
-| Transcript | optional: an `.srt` or `.vtt`, ideally with the speakers' names (or let the app write one) |
+| Video | one file per camera, as many as there are: `.mp4`, `.mov`, `.m4v`, `.webm`, `.3gp` (`.mkv` where the browser plays it) |
+| Audio | one file per mic, as many as there are: `.wav` is best (also `.bwf`); `.m4a`, `.mp3`, `.flac`, `.aac`, `.ogg`, `.opus`, `.aiff`, `.caf` work |
+| Transcript | optional: subtitles (`.srt`, `.vtt`, `.sbv`, `.ass`, `.ssa`), or a transcript from a transcription tool as `.json` (word timings are kept) or `.txt` with times in it; ideally with the speakers' names (or let the app write one) |
 | Project file | a `.md` project file saved earlier, to carry on with that edit |
 
-Any mix works, even a single video. Name the files after the people (`sam_video.mp4`, `sam_mic.wav`) and each mic
-is paired with its camera automatically.
+Any mix works: a single video, three people with a camera and a mic each, videos only, audio only. Drop the files
+or the whole folder they're in (folders inside it count too).
+
+- **Who's who** comes from the file names (`sam_video.mp4`, `sam_mic.wav`), or from the folders when each person's
+  files are in a folder of their own. Camera and recorder files with no name in them (`C0001.MP4`, `TR1.WAV`) are
+  paired by length. Every name can be changed on the first screen before you start.
+- **Recordings that stopped and started again** (one person's recording in two or more shorter files) go in one
+  lane, and each take is placed where it happened in the conversation: the app works it out from who speaks when,
+  and from the transcript if there is one. It says where it put them, with Undo, and the video recorded with each
+  take moves along with it.
+- **Files started at different moments** (a camera switched on after the recorder, two phones started one after the
+  other) are lined up by their sound when you open them.
+- **Left out by themselves:** the hidden system files that external drives keep next to every file, files that
+  aren't recordings, and a recording of everyone mixed together when the separate mics are there. The first screen
+  says what it left out.
+- **Several episodes in one folder:** the app asks which one to edit.
 
 ## Editing
 
@@ -25,13 +39,19 @@ is paired with its camera automatically.
   to fix its spelling; the captions follow. The tabs at the top switch between the imported transcript and an
   automatic one.
 - **Video (right).** Plays the edit as it will look. Under it, choose the camera for the whole video (Auto follows
-  whoever is talking, Side by side shows both, or pick one person). With part of the timeline selected, the same
-  buttons set the camera for just that part.
+  whoever is talking, Side by side shows everyone, or pick one person). With part of the timeline selected, the same
+  buttons set the camera for just that part. Three or four cameras side by side are shown in a row or as a 2×2 grid,
+  more as a grid of three across.
 - **Timeline (bottom).** Cameras on top, then the words, then each mic in its own lane with its own volume, mute and
-  solo. Drag a lane's lower edge to make it taller or shorter.
+  solo. A lane of takes shows where each take starts, with the gaps between them darkened. Drag a lane's lower edge to
+  make it taller or shorter.
   - *Cut on the timeline:* drag across it and press <kbd>Delete</kbd>. Or press <kbd>B</kbd> to split at the
     playhead, split again on the other side, click the piece in between and press <kbd>Delete</kbd>.
   - *Silence one mic:* select part of a mic's lane and press <kbd>M</kbd> (a cough, a "yeah" over the other person).
+- **Cameras and sound in step.** A camera started earlier or later than the sound is lined up the first time the
+  files are opened: the app compares the camera's own sound with the mics and moves it into place (to within a
+  hundredth of a second, with Undo). Right-click a camera's lane to line it up again or to move it by hand; right-click a mic's
+  lane to move that mic, or one take of it (a time like 22:42.9 works as well as milliseconds).
 - **Fine-tune a cut.** Double-click a cut or press <kbd>R</kbd>. You see the sound right before and after it, move
   each edge in 5 ms, 1 ms or one-frame steps, and play the join until it sounds natural.
 - **Suggestions.** Fillers (um, uh), repeated words, "you know", stutters and long pauses are listed for you to cut
@@ -67,16 +87,22 @@ time. Long episodes take a while; you can keep editing meanwhile.
 
 ## Privacy
 
-Everything runs in the browser tab. Recordings, transcripts and edits are never uploaded. The app downloads two
-libraries from a public CDN when they are first needed: Mediabunny, to make the video, and, only if you use the
-Automatic tab, Transformers.js with its speech model. Project files carry an anonymous device id (8 random
-characters) so two people's files can be told apart. No names or addresses are recorded.
+Everything runs in the browser tab: recordings, transcripts and edits are never uploaded, and there is no account
+and no tracking. The page downloads two open-source libraries from a public CDN when they're first needed:
+Mediabunny, to make the video, and, only if you use the Automatic tab, Transformers.js, which then downloads its
+speech model from the public library it's published in. Nothing of yours is sent along.
+
+A project file is only made when you download one. It holds your edit and its history, the names of your files, the
+names you gave the people, the browser's version and screen size, and an anonymous device id (8 random characters)
+so that two people's files can be told apart.
 
 ## Browsers
 
 Made for Chrome and Edge on a computer; they also have the fastest video export. Other up-to-date desktop browsers
 work for editing, and video export needs a browser with WebCodecs. It's designed for a keyboard and a mouse or
-trackpad.
+trackpad. The first screen says so straight away when it's opened on a phone or tablet (with a button to send the
+link to a computer), when the browser can't make video files, or when the window can't keep your work (private
+browsing).
 
 ## Running it yourself
 
@@ -91,7 +117,7 @@ Opening `index.html` straight from disk doesn't work: browsers block JavaScript 
 
 | Folder | What's in it |
 |---|---|
-| `js/` | the app, as plain ES modules: `app.js` ties it together, `engine.js` plays the edit, `render.js` makes the video |
+| `js/` | the app, as plain ES modules: `app.js` ties it together, `intake.js` works out whose each file is, `arrange.js` places takes in time, `sync.js` lines up files by their sound, `engine.js` plays the edit, `render.js` makes the video |
 | `css/` | styles |
 | `tests/` | unit tests for the editing logic |
 | `docs/` | the project file format |

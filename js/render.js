@@ -1,6 +1,7 @@
 // The finished video (or the sound alone), made in the browser from the original files. Everything is applied the
-// way the preview shows it: the cuts with their crossfades, the cameras (automatic switching, both side by side or
-// one camera, and any part where a camera was picked by hand), mic mutes, voice volumes and the captions.
+// way the preview shows it: the cuts with their crossfades, the cameras (automatic switching, all side by side or
+// one camera, any part where a camera was picked by hand, and each camera's takes where they ran), mic mutes, voice
+// volumes and the captions.
 // Decoding and encoding use the browser's own video engine (WebCodecs) through Mediabunny (MPL-2.0), loaded the
 // first time something is exported.
 import { APP_NAME, APP_VERSION } from "./version.js";
@@ -10,7 +11,13 @@ import { lowerBound } from "./util.js";
 
 const MEDIABUNNY = "https://cdn.jsdelivr.net/npm/mediabunny@1.66.7/dist/bundles/mediabunny.min.mjs";
 let mbPromise = null;
-export const loadMediabunny = () => (mbPromise ||= import(MEDIABUNNY).catch((e) => { mbPromise = null; throw e; }));
+export const loadMediabunny = () => (mbPromise ||= import(MEDIABUNNY).catch((e) => {
+  mbPromise = null;                                       // the next try downloads it again
+  console.warn("video maker", e);
+  throw Object.assign(new Error(navigator.onLine === false
+    ? "You're offline. The part of the app that makes video files is downloaded the first time you export: connect to the internet and try again."
+    : "The part of the app that makes video files couldn't be downloaded. Check the internet connection and try again."), { network: true });
+}));
 
 export const QUALITIES = [
   { id: "medium", label: "Standard", key: "QUALITY_MEDIUM" },
@@ -113,6 +120,28 @@ export function drawCaption(ctx, g, raw, style, W, H) {
   }
 }
 
+/** n pictures on a W x H frame: in a row up to 3, then 2 x 2, then 3 across, a shorter last row centered (the same as the preview) */
+export function tiles(n, W, H) {
+  if (n <= 1) return [{ x: 0, y: 0, w: W, h: H }];
+  const gap = Math.max(2, Math.round(W * 0.003));
+  const cols = n <= 3 ? n : n === 4 ? 2 : 3, rows = Math.ceil(n / cols);
+  const w = (W - gap * (cols - 1)) / cols, h = (H - gap * (rows - 1)) / rows;
+  const last = n - (rows - 1) * cols;
+  return Array.from({ length: n }, (_, k) => {
+    const r = Math.floor(k / cols);
+    const shift = r === rows - 1 ? ((cols - last) * (w + gap)) / 2 : 0;
+    return { x: (k % cols) * (w + gap) + shift, y: r * (h + gap), w, h };
+  });
+}
+
+/** the middle of a W x H picture, cut to the shape of the tile it goes into */
+function drawCover(ctx, pic, W, H, t) {
+  const ta = t.w / t.h, sa = W / H;
+  let sx = 0, sy = 0, sw = W, sh = H;
+  if (ta < sa) { sw = H * ta; sx = (W - sw) / 2; } else { sh = W / ta; sy = (H - sh) / 2; }
+  ctx.drawImage(pic, sx, sy, sw, sh, t.x, t.y, t.w, t.h);
+}
+
 // ---------------------------------------------------------------- the render
 
 /**
@@ -181,14 +210,13 @@ export async function renderEdit(A, opts) {
     const times = new Map(cams.map((c) => [c.id, []]));
     for (let n = 0; n < nFrames; n++) {
       const raw = A.map.outToRaw((n + 0.5) / fps);
-      let v = cams.length > 1 ? A.camChoice(raw) : cams[0].id;
-      if (v !== "both" && !times.has(v)) v = cams[0].id;
-      const show = v === "both" ? cams.map((c) => c.id) : [v];
+      let show = A.camsAt(raw).filter((id) => times.has(id));
+      if (!show.length) show = [cams[0].id];
       for (const id of show) { const c = cams.find((x) => x.id === id); times.get(id).push(Math.max(c.first || 0, raw - c.offset)); }
       frames[n] = { raw, show };
     }
     const iters = new Map(cams.map((c) => [c.id, c.sink.canvasesAtTimestamps(times.get(c.id))]));
-    const lastPic = new Map();
+    const lastPic = new Map(), used = new Map();
     const capOn = !!opts.captions && A.captions.groups.length > 0;
     const capStyle = A.captions.style;
 
@@ -225,13 +253,16 @@ export async function renderEdit(A, opts) {
             const r = await iters.get(id).next();
             if (r.value?.canvas) lastPic.set(id, r.value.canvas);
             pics.push(r.value?.canvas || lastPic.get(id) || null);
+            // a take whose last picture is in: its decoder is let go now, not at the end (many takes, many decoders)
+            used.set(id, (used.get(id) || 0) + 1);
+            if (used.get(id) === times.get(id).length) await iters.get(id).return?.();
           }
           ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
           if (pics.length === 1) { if (pics[0]) ctx.drawImage(pics[0], 0, 0, W, H); }
           else {
-            // side by side: the middle of each camera's picture, full height
-            const gap = Math.max(2, Math.round(W * 0.003)), half = (W - gap) / 2;
-            pics.forEach((p, k) => { if (p) ctx.drawImage(p, (W - half) / 2, 0, half, H, k * (half + gap), 0, half, H); });
+            // side by side: the middle of each camera's picture, cut to its tile
+            const T = tiles(pics.length, W, H);
+            pics.forEach((p, k) => { if (p) drawCover(ctx, p, W, H, T[k]); });
           }
           if (capOn) { const g = captionAt(A.captions.groups, f.raw); if (g) drawCaption(ctx, g, f.raw, capStyle, W, H); }
           await videoSource.add(n / fps, 1 / fps);

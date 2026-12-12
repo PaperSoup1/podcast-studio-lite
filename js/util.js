@@ -51,6 +51,22 @@ export function fmtDelta(sec) {
   return a < 1 ? `${sign}${Math.round(a * 1000)} ms` : `${sign}${a.toFixed(2)} s`;
 }
 
+/** "3.20 s" / "850 ms": how far something was moved in time (no sign) */
+export function fmtShift(sec) {
+  const a = Math.abs(sec);
+  return a < 1 ? `${Math.round(a * 1000)} ms` : `${a.toFixed(a < 10 ? 2 : 1)} s`;
+}
+
+/** a time shift typed by a person: "1200" or "1200 ms", "1.5 s", "-850", "+2,5s", or a time "22:42.9", "1:05:00" -> seconds, or null */
+export function parseShift(v) {
+  const c = String(v).trim().replace(/−/g, "-").match(/^([+-]?)(?:(\d+):)?(\d+):(\d{1,2}(?:[.,]\d+)?)$/);
+  if (c) { const x = Number(c[2] || 0) * 3600 + Number(c[3]) * 60 + parseFloat(c[4].replace(",", ".")); return c[1] === "-" ? -x : x; }
+  const m = String(v).trim().replace(",", ".").match(/^([+\-−]?\d*\.?\d+)\s*(ms|s|secs?|seconds?)?$/i);
+  if (!m) return null;
+  const x = parseFloat(m[1].replace("−", "-"));
+  return /^s/i.test(m[2] || "") ? x : x / 1000;
+}
+
 export function fmtDur(sec) {
   if (sec < 1) return `${Math.round(sec * 1000)} ms`;
   if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)} s`;

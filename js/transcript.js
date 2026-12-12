@@ -61,7 +61,7 @@ export class TranscriptView {
     const r = T.uploaded, l = T.local;
     const pct = (x) => `${Math.round((x / Math.max(1, A.duration)) * 100)}%`;
     this.tabs.replaceChildren(
-      tab("uploaded", "Imported", r ? `${r.words.length.toLocaleString()} words` : "none yet", r ? `From “${r.name}”` : "A subtitle file (.srt or .vtt) you import"),
+      tab("uploaded", "Imported", r ? `${r.words.length.toLocaleString()} words` : "none yet", r ? `From “${r.name}”` : "A transcript file you import (.srt, .vtt, .txt, .json…)"),
       tab("local", "Automatic", l?.done ? `${l.words.length.toLocaleString()} words` : A.localJob?.running ? `transcribing… ${pct(A.localProgress?.done || 0)}` : l?.words?.length ? `${pct(l.next || 0)} done` : "optional", "Made by this app on your computer, with exact word timing"));
   }
 
@@ -127,7 +127,7 @@ export class TranscriptView {
     return h("div.empty",
       h("div.empty-ic", icon("doc", 28)),
       h("h3", "No transcript yet"),
-      h("p", "Import the subtitle file from your recording app (.srt or .vtt), or let this app transcribe the recording for you."),
+      h("p", "Import the transcript from your recording app (subtitles such as .srt or .vtt, or a .txt or .json transcript with times in it), or let this app transcribe the recording for you."),
       h("div.row.center",
         h("button.primary", { onclick: () => A.pickTranscriptFile() }, icon("upload", 15), " Import transcript…"),
         h("button", { onclick: () => A.setActiveTranscript("local") }, "Transcribe automatically")),

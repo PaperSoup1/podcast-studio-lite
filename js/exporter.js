@@ -55,7 +55,8 @@ export function openExport(A, { tab } = {}) {
   const hasVideo = A.cams.length > 0;
   const base = safeFileName(A.project.name);
   const prefs = JSON.parse(localStorage.getItem("psl.export") || "{}");
-  const cam0 = A.cams[0];
+  // the export can be as sharp as the sharpest camera
+  const cam0 = [...A.cams].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
   const v0 = cam0 && A.monitor?.activeVideo(cam0.id);
   const srcW = cam0?.width || v0?.videoWidth || 0, srcH = cam0?.height || v0?.videoHeight || 0;
   const sizes = sizeChoices(srcW, srcH);
@@ -85,9 +86,9 @@ export function openExport(A, { tab } = {}) {
   const row = (label, ctl, hint) => h("div.ex-row", h("div.ex-label", label, hint ? h("div.ex-hint", hint) : null), h("div.ex-ctl", ctl));
   const segs = (opts, cur, set) => h("div.segs", opts.map(([v, l]) => h("button.seg" + (v === cur ? ".on" : ""), { onclick: () => { set(v); settings(); } }, l)));
   const camSummary = () => {
-    if (A.cams.length < 2) return null;
+    if ((A.camGroups?.length || 0) < 2) return null;
     const m = A.edit.camMode || "auto";
-    const name = m === "auto" ? "switches to whoever is talking" : m === "both" ? "both side by side" : `${A.cams.find((c) => c.id === m)?.label || "one camera"} only`;
+    const name = m === "auto" ? "switches to whoever is talking" : m === "both" ? (A.camGroups.length > 2 ? "all side by side" : "both side by side") : `${A.camGroups.find((g) => g.id === m)?.label || "one camera"} only`;
     const n = A.edit.cams.length;
     return `Camera: ${name}${n ? `, with ${n} part${n > 1 ? "s" : ""} chosen by hand` : ""}`;
   };
@@ -154,15 +155,10 @@ export function openExport(A, { tab } = {}) {
       // a browser without the usual video encoder makes a WebM file instead
       try { const MB = await loadMediabunny(); if ((await MB.getFirstEncodableVideoCodec(["avc", "vp9", "av1"], { width: o.width, height: o.height })) !== "avc") fileName = name.replace(/\.mp4$/, ".webm"); } catch { /* checked again while rendering */ }
     }
-    if (!isWav) {
-      target = await openTarget(fileName, fileName.split(".").pop(), fileName.endsWith(".webm") ? "video/webm" : mime, o.video ? "Video" : "Audio");
-      if (!target) return;                                // the save dialog was closed
-    } else if (window.showSaveFilePicker) {
-      try {
-        const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "Audio", accept: { "audio/wav": [".wav"] } }] });
-        target = { kind: "file", handle, name: handle.name };
-      } catch (e) { if (e?.name === "AbortError") return; }
-    }
+    // every export is written as it's made: to the file the person picks, else to the browser's own storage first
+    // (then downloaded), so a long one never has to fit in memory
+    target = await openTarget(fileName, fileName.split(".").pop(), fileName.endsWith(".webm") ? "video/webm" : mime, o.video ? "Video" : "Audio");
+    if (!target) return;                                  // the save dialog was closed
     busy = true;
     A.exporting = true;
     let cancel = false, lock = null;
@@ -193,14 +189,13 @@ export function openExport(A, { tab } = {}) {
     try {
       let res;
       if (isWav) {
-        const blob = await renderEditedWav(A, { which: o.which || "mix", onProgress: (f) => progress({ done: f * total }), isCancelled: () => cancel });
-        if (target?.kind === "file") { const w = await target.handle.createWritable(); await w.write(blob); await w.close(); }
-        res = { blob, ext: "wav", mime, seconds: (performance.now() - t0) / 1000 };
+        const out = await renderEditedWav(A, { which: o.which || "mix", writable: target.writable, onProgress: (f) => progress({ done: f * total }), isCancelled: () => cancel });
+        res = { blob: out instanceof Blob ? out : null, ext: "wav", mime, seconds: (performance.now() - t0) / 1000 };
       } else {
         res = await renderEdit(A, { ...o, writable: target.writable, onProgress: progress, isCancelled: () => cancel });
       }
       let bytes = res.blob?.size || 0, file = res.blob || null;
-      if (target?.kind === "file" && !isWav) bytes = (await target.handle.getFile()).size;
+      if (target?.kind === "file") bytes = (await target.handle.getFile()).size;
       if (target?.kind === "temp") { file = await target.handle.getFile(); bytes = file.size; }
       const outName = target?.kind === "file" ? target.name : name.replace(/\.mp4$/, "." + res.ext);
       if (target?.kind !== "file") downloadBlob(file, outName);
@@ -252,7 +247,7 @@ export function openExport(A, { tab } = {}) {
   function failed(e) {
     box.replaceChildren(head("Export didn't finish"),
       h("div.ex-body", h("p", String(e?.message || e)),
-        h("p.dim", "Your edit is safe. Try again, or try a smaller resolution. Chrome or Edge on a computer works best.")),
+        h("p.dim", e?.network ? "Your edit is safe: nothing is lost." : "Your edit is safe. Try again, or try a smaller resolution. Chrome or Edge on a computer works best.")),
       h("div.ex-foot", h("div.spacer"), h("button", { onclick: close }, "Close"), h("button.primary", { onclick: () => settings() }, "Back")));
   }
 

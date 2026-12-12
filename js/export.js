@@ -27,7 +27,7 @@ export function clock3(t) {
   return `${h}:${String(m).padStart(2, "0")}:${s.toFixed(3).padStart(6, "0")}`;
 }
 
-const SRC_CODE = { est: "e", fit: "f", ref: "r", interp: "i", local: "l" };
+const SRC_CODE = { est: "e", fit: "f", ref: "r", interp: "i", local: "l", word: "w" };
 const pipeEsc = (s) => String(s).replace(/\|/g, "\\|").replace(/\n/g, " ");
 const ms = (x) => Math.round(x * 1000);
 
@@ -57,13 +57,19 @@ export function projectData(A) {
     files: A.project.files,
     people: A.project.people,
     duration: A.duration, edited: A.map.total, fps: A.fps || null,
-    tracks: A.mics.map((m) => ({ id: m.id, label: m.label, person: m.pi, file: m.file?.name, gainDb: m.gainDb || 0, autoDb: m.autoDb || 0, trimDb: m.trimDb || 0, speechDb: m.speechDb ?? null, offset: m.offset || 0, sr: m.src?.sr })),
-    cams: A.cams.map((c) => ({ id: c.id, label: c.label, person: c.pi, file: c.file?.name, offset: c.offset || 0 })),
+    tracks: A.mics.map((m) => ({
+      id: m.id, label: m.label, person: m.pi, file: (m.file || m.parts?.[0]?.file)?.name, gainDb: m.gainDb || 0, autoDb: m.autoDb || 0, trimDb: m.trimDb || 0,
+      speechDb: m.speechDb ?? null, offset: m.offset || 0, sr: m.src?.sr,
+      ...(m.takes ? { parts: m.parts.map((p) => ({ file: p.file.name, offset: p.offset, duration: Math.round(p.src.duration * 1000) / 1000, fromVideo: !!p.fromVideo })) } : {}),
+    })),
+    cams: A.cams.map((c) => ({ id: c.id, label: c.label, person: c.pi, lane: c.groupId || c.id, file: c.file?.name, offset: c.offset || 0, duration: Math.round((c.duration || 0) * 1000) / 1000 })),
+    sync: A.project.sync || null,
+    arranged: A.project.arranged || null,
     transcripts: {
       uploaded: U ? { name: U.name, cues: U.cues?.length || 0, cueList: (U.cues || []).map((c) => [c.a, c.b, c.text, c.spk ?? null]), fit: U.fit || null, words: packWords(U.words) } : null,
       local: T.local?.words?.length ? { model: T.local.model, device: T.local.device, done: !!T.local.done, words: packWords(T.local.words) } : null,
     },
-    wordFormat: "[start_ms, end_ms, word, speaker (person index), timing: e = shared out over the line's time, f = fitted (older versions), r = from the automatic transcript, i = in between, l = automatic transcript]",
+    wordFormat: "[start_ms, end_ms, word, speaker (person index), timing: e = shared out over the line's time, w = the imported transcript's own word times, f = fitted (older versions), r = from the automatic transcript, i = in between, l = automatic transcript]",
     active: A.activeT,
     edit: A.edit,
     suggestionFormat: "[first word, last word, kind, decision: cut / keep / open (not decided), how it was decided, start_ms, end_ms, prior]",
@@ -190,7 +196,7 @@ export function buildLogMarkdown(A) {
   L.push("");
 
   if (A.edit.mutes.length) {
-    L.push("## Mic mutes (one mic silenced, the other kept)");
+    L.push(`## Mic mutes (one mic silenced, ${A.mics.length > 2 ? "the others" : "the other"} kept)`);
     L.push("");
     L.push("| mic | from | to | length | what that mic had there |");
     L.push("|---|---|---|---|---|");
@@ -203,7 +209,7 @@ export function buildLogMarkdown(A) {
   if (A.edit.cams.length || (A.edit.camMode && A.edit.camMode !== "auto")) {
     L.push("## Cameras");
     L.push("");
-    const camName = (id) => (id === "both" ? "both cameras" : id === "auto" ? "automatic" : (A.cams.find((c) => c.id === id)?.label || id) + "'s camera");
+    const camName = (id) => (id === "both" ? "all cameras side by side" : id === "auto" ? "automatic" : (A.cams.find((c) => c.id === id)?.label || id) + "'s camera");
     L.push(`- Whole video: ${camName(A.edit.camMode || "auto")}`);
     for (const k of A.edit.cams) L.push(`- ${clock3(k.a)} – ${clock3(k.b)}: ${camName(k.cam)}`);
     L.push("");
@@ -373,18 +379,28 @@ export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRa
   return { sr, frames, chunks };
 }
 
-/** The edit as a 16-bit WAV file (same sound as the video export). which: "mix" or a mic id. -> Blob */
-export async function renderEditedWav(A, { which = "mix", onProgress, isCancelled } = {}) {
+/**
+ * The edit as a 16-bit WAV file (same sound as the video export). which: "mix" or a mic id.
+ * writable (a file being written): the sound goes straight into it, block by block, and the header (which needs the
+ * final length) is written last, so even a three-hour episode never has to fit in memory -> {bytes}. Without: -> Blob
+ */
+export async function renderEditedWav(A, { which = "mix", onProgress, isCancelled, writable = null } = {}) {
   const au = editedAudio(A, { which, isCancelled });
   const parts = [];
   let total = 0, n = 0;
+  if (writable) await writable.write(new Uint8Array(44));           // room for the header
   for await (const pcm of au.chunks()) {
     const i16 = new Int16Array(pcm.length);
     for (let i = 0; i < pcm.length; i++) { const v = Math.max(-1, Math.min(1, pcm[i])); i16[i] = v < 0 ? v * 32768 : v * 32767; }
-    parts.push(i16);
+    if (writable) await writable.write(i16); else parts.push(i16);
     total += i16.length;
     onProgress?.(Math.min(1, total / Math.max(1, au.frames)));
     if (++n % 8 === 0) await new Promise((r) => setTimeout(r, 0));
+  }
+  if (writable) {
+    await writable.write({ type: "write", position: 0, data: wavHeader(total, au.sr) });
+    await writable.close();
+    return { bytes: 44 + total * 2 };
   }
   return new Blob([wavHeader(total, au.sr), ...parts], { type: "audio/wav" });
 }

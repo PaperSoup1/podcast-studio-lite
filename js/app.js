@@ -1,6 +1,6 @@
 // Podcast Studio Lite - the editor. Wires the pieces together: files -> sources, the edit (with undo),
 // playback, transcript, timeline, fine-tuning cuts, captions, saving, the edit history and the exports.
-import { h, clamp, fmtTime, fmtDur, fmtWait, debounce, throttle, hash, normWord, splitPunct, lowerBound, safeFileName, bumpUid } from "./util.js";
+import { h, clamp, fmtTime, fmtDur, fmtWait, fmtShift, parseShift, debounce, throttle, hash, normWord, splitPunct, lowerBound, safeFileName, bumpUid } from "./util.js";
 import { TimeMap, keepSegments } from "./timemap.js";
 import {
   emptyEdit, addCut, restoreRange, removeCut, setCutEdge, cutAt, addMute, setMuteEdge, addFix, removeFix, fixIndex,
@@ -9,7 +9,11 @@ import {
 import { parseSubtitles, cuesToWords, alignToReference, similarity } from "./srt.js";
 import { speechThreshold, speechLevel, captionSpeakers, assignSpeakers, HOP } from "./timing.js";
 import { findSuggestions, REASON_LABEL } from "./suggest.js";
-import { openAudio, parseMp4, buildPeaks, videoMeta } from "./media.js";
+import { openAudio, parseMp4, buildPeaks, buildEnv, videoMeta, Mp4AudioSource, PartsSource, composePeaks } from "./media.js";
+import { findLag, sumEnvs } from "./sync.js";
+import { planTracks } from "./intake.js";
+import { placeTakes } from "./arrange.js";
+import { renameOldTranscriptKey, uploadedOf } from "./compat.js";
 import { Engine } from "./engine.js";
 import { Monitor, Thumbnailer, autoCamPlan, camAt } from "./monitor.js";
 import { Timeline } from "./timeline.js";
@@ -27,10 +31,10 @@ import { LocalTranscriber, MODELS } from "./transcribe.js";
 import { toast, menu, dialog, prompt, isTyping, closeMenu } from "./ui.js";
 
 const $ = (s) => document.querySelector(s);
-const COLORS = ["#3dd9c1", "#a48bff", "#ff9f43", "#5ffd44"];
+const COLORS = ["#3dd9c1", "#a48bff", "#ff9f43", "#5ffd44", "#ff6b9a", "#4da3ff", "#ffd23c", "#c58bff"];
 const PEAKS_VERSION = "pk1";
 const DEFAULT_SETTINGS = { padBefore: 0.15, padAfter: 0.15, pauseKeep: 0.35, pauseShow: 0.9, pauseMin: 1.0, xf: 10, longCut: 120 };
-const SRC_NAME = { e: "est", f: "fit", r: "ref", i: "interp", l: "local" };
+const SRC_NAME = { e: "est", f: "fit", r: "ref", i: "interp", l: "local", w: "word" };
 
 function normalizeEdit(e) {
   const d = emptyEdit();
@@ -48,6 +52,7 @@ function speechPeak(env) {
   loud.sort((a, b) => a - b);
   return loud[Math.floor(loud.length * 0.995)] || loud[loud.length - 1];
 }
+const ordinal = (n) => ["", "1st", "2nd", "3rd"][n] || `${n}th`;
 /** quiet mics are drawn bigger so they're as easy to see as loud ones (display only, not the sound) */
 const displayGain = (peak) => (peak > 0 ? clamp(0.42 / Math.max(peak, 1e-4), 1, 48) : 1);
 /** average speech loudness = TARGET for every mic (dB of the 10 ms RMS, about -20 dBFS of speech ≈ -16 LUFS) */
@@ -71,6 +76,54 @@ function speechLoudness(envs) {
     return cnt > 50 ? 10 * Math.log10(sum / cnt) : NaN;
   });
 }
+/**
+ * lanes of takes that were recorded together (the whole session stopped and started again): the same number of takes,
+ * each take about as long as one of the other lane's (the numbers in their names needn't say which).
+ * -> [{mics, maps}]: every mic in one set; maps[i][k] = the part of mics[i] that ran with part k of mics[0]
+ */
+function takeSets(mics) {
+  const near = (a, b) => Math.abs(a - b) <= Math.max(2, 0.02 * Math.max(a, b));
+  const match = (A, B) => {
+    const used = new Set(), map = [];
+    for (const p of A.parts) {
+      let best = -1;
+      B.parts.forEach((q, j) => {
+        if (used.has(j) || !near(p.src.duration, q.src.duration)) return;
+        if (best < 0 || Math.abs(q.src.duration - p.src.duration) < Math.abs(B.parts[best].src.duration - p.src.duration)) best = j;
+      });
+      if (best < 0) return null;
+      used.add(best);
+      map.push(best);
+    }
+    return map;
+  };
+  const sets = [];
+  for (const m of mics) {
+    const G = sets.find((x) => !x.mics.some((y) => y.pi === m.pi) && x.mics[0].parts.length === m.parts.length && match(x.mics[0], m));
+    if (G) { G.mics.push(m); G.maps.push(match(G.mics[0], m)); }
+    else sets.push({ mics: [m], maps: [m.parts.map((_, k) => k)] });
+  }
+  return sets;
+}
+
+/**
+ * give each track the id its file(s) had when the project was last opened (prev: that opening's list, from the edit
+ * history), new ones the next free id; then order them by id. Without this, files dropped in another order would
+ * swap ids, and with them their volumes, offsets and mutes.
+ */
+function keepIds(list, prev, filesOf, prefix) {
+  const byFile = new Map();
+  for (const x of prev || []) for (const f of x.files || [x.file]) if (f && x.id) byFile.set(f, x.id);
+  const used = new Set();
+  for (const x of list) {
+    const id = byFile.size ? filesOf(x).map((f) => byFile.get(f)).find((v) => v && !used.has(v)) : null;
+    x.id = id || null;
+    if (id) used.add(id);
+  }
+  let n = 0;
+  for (const x of list) if (!x.id) { while (used.has(prefix + n)) n++; x.id = prefix + n; used.add(x.id); }
+  list.sort((a, b) => Number(a.id.slice(prefix.length)) - Number(b.id.slice(prefix.length)));
+}
 function shiftEnv(env, offset) {
   const k = Math.round(offset / HOP);
   if (!k) return env;
@@ -79,26 +132,6 @@ function shiftEnv(env, offset) {
   return out;
 }
 
-/**
- * Projects saved by the earliest builds stored the imported transcript under another key. Rename it
- * everywhere it appears (transcripts, the active tab, spelling fixes, cuts, suggestion decisions), so those edits
- * open with everything still linked.
- */
-function renameOldTranscriptKey(S) {
-  const OLD = "riverside", NEW = "uploaded";
-  if (!S) return;
-  if (S.transcripts?.[OLD] && !S.transcripts[NEW]) S.transcripts[NEW] = S.transcripts[OLD];
-  if (S.transcripts) delete S.transcripts[OLD];
-  if (S.activeT === OLD) S.activeT = NEW;
-  const E = S.edit;
-  if (!E) return;
-  for (const f of E.fixes || []) if (f.t === OLD) f.t = NEW;
-  for (const c of E.cuts || []) {
-    if (c.src?.t === OLD) c.src.t = NEW;
-    if (c.sid?.startsWith(OLD + ":")) c.sid = NEW + c.sid.slice(OLD.length);
-  }
-  if (E.sugg) for (const k of Object.keys(E.sugg)) if (k.startsWith(OLD + ":")) { E.sugg[NEW + k.slice(OLD.length)] = E.sugg[k]; delete E.sugg[k]; }
-}
 
 class App {
   constructor() {
@@ -106,7 +139,7 @@ class App {
     this.edit = emptyEdit();
     this.history = new History(() => this.edit, (e) => { this.edit = normalizeEdit(e); this.changed({ render: true }); });
     this.settings = { ...DEFAULT_SETTINGS };
-    this.mics = []; this.cams = []; this.people = [];
+    this.mics = []; this.cams = []; this.camGroups = []; this.people = []; this.partners = new Map();
     this.peaks = new Map(); this.peaksProgress = {};
     this.thumbs = new Map();
     this.duration = 0;
@@ -139,8 +172,27 @@ class App {
     this.camChoice = (raw) => {
       const o = camAt([], this.edit.cams, raw);
       const mode = o.override ? o.cam : this.edit.camMode || "auto";
-      if (mode === "both" || this.cams.some((c) => c.id === mode)) return mode;
-      return camAt(this.camPlan || [{ a: 0, b: this.duration, cam: this.cams[0]?.id || null }], [], raw).cam;
+      if (mode === "both" || this.camGroups.some((g) => g.id === mode)) return mode;
+      return camAt(this.camPlan || [{ a: 0, b: this.duration, cam: this.camGroups[0]?.id || null }], [], raw).cam;
+    };
+    // the camera files on screen at raw t: the chosen camera's take that's running then. A camera with nothing at
+    // that moment (between takes, or not started yet) gives way to one that has a picture.
+    this.camsAt = (raw) => {
+      const G = this.camGroups;
+      if (!G.length) return [];
+      const take = (g) => g.cams.find((c) => raw >= c.offset - 0.02 && raw < c.offset + c.duration) || null;
+      const choice = G.length > 1 ? this.camChoice(raw) : G[0].id;
+      if (choice === "both") {
+        const all = G.map(take).filter(Boolean);
+        if (all.length) return all.slice(0, 9).map((c) => c.id);       // side by side: up to nine (3 x 3)
+      }
+      const g = G.find((x) => x.id === choice) || G[0];
+      const c = take(g) || G.map(take).find(Boolean);
+      if (c) return [c.id];
+      // nobody has a picture here: the take nearest in time
+      let best = g.cams[0], bd = Infinity;
+      for (const x of g.cams) { const d = Math.min(Math.abs(raw - x.offset), Math.abs(raw - x.offset - x.duration)); if (d < bd) { bd = d; best = x; } }
+      return [best.id];
     };
     this.keymap = new Keymap();
     this.xfFor = (rawA, rawB) => {
@@ -176,17 +228,17 @@ class App {
         const r = await dialog({
           title: "Which edit should continue?",
           body: [h("p", `This browser has a newer save of these files (${saved.edit?.cuts?.length || 0} cuts, ${new Date(saved.updated).toLocaleString()}).`),
-            h("p", `The log file has ${spec.log.edit?.cuts?.length || 0} cuts (exported ${new Date(spec.log.exported).toLocaleString()}).`)],
-          buttons: [{ label: "Cancel", value: null }, { label: "The log file", value: "log" }, { label: "This browser's save", value: "saved", primary: true }],
+            h("p", `The project file has ${spec.log.edit?.cuts?.length || 0} cuts (saved ${new Date(spec.log.exported).toLocaleString()}).`)],
+          buttons: [{ label: "Cancel", value: null }, { label: "The project file", value: "file" }, { label: "This browser's save", value: "saved", primary: true }],
         });
         if (r === null) return;
-        if (r === "log") saved = fromLog;
+        if (r === "file") saved = fromLog;
       } else saved = fromLog;
     } else if (saved) {
       const r = await dialog({
         title: "You've edited these files before",
         body: [h("p", h("b", saved.name), ` · ${saved.edit?.cuts?.length || 0} cuts · last edited ${new Date(saved.updated).toLocaleString()}`),
-          h("p.dim", `“Start over” keeps that edit too - it stays in the list on the first screen${older ? ` (with ${older} older one${older > 1 ? "s" : ""})` : ""}.`)],
+          h("p.dim", `“Start over” keeps that edit too: it stays in the list on the first screen${older ? ` (with ${older} older one${older > 1 ? "s" : ""})` : ""}.`)],
         buttons: [{ label: "Start over", value: "new" }, { label: "Continue that edit", value: "continue", primary: true }],
       });
       if (r === null) return;
@@ -221,14 +273,16 @@ class App {
 
   projectFromLog(d, id) {
     const T = d.transcripts || {};
-    const U = T.uploaded || T.riverside;          // project files from early builds used another key
-    const rv = U ? { name: U.name, cues: (U.cueList || []).map((c, i) => ({ a: c[0], b: c[1], text: c[2], spk: c[3] ?? null, i })), words: unpackWords(U.words), fit: U.fit || { how: "from project file" } } : null;
+    const U = uploadedOf(T);                      // project files from early builds used another key
+    const rv = U ?{ name: U.name, cues: (U.cueList || []).map((c, i) => ({ a: c[0], b: c[1], text: c[2], spk: c[3] ?? null, i })), words: unpackWords(U.words), fit: U.fit || { how: "from project file" } } : null;
     const lc = T.local ? { model: T.local.model, device: T.local.device, words: unpackWords(T.local.words), done: !!T.local.done, next: T.local.done ? d.duration : (T.local.words?.length ? T.local.words[T.local.words.length - 1][1] / 1000 : 0) } : null;
     const tracks = {};
-    for (const t of d.tracks || []) tracks[t.id] = { gainDb: t.gainDb || 0, trimDb: t.trimDb ?? undefined, autoGain: t.autoGain ?? undefined, offset: t.offset || 0 };
+    for (const t of d.tracks || []) tracks[t.id] = { gainDb: t.gainDb || 0, trimDb: t.trimDb ?? undefined, autoGain: t.autoGain ?? undefined, offset: t.offset || 0, parts: t.parts ? Object.fromEntries(t.parts.map((x) => [x.file, x.offset])) : undefined };
     return {
       id, name: d.project?.name, created: d.project?.created, updated: Date.parse(d.exported) || Date.now(),
-      edit: d.edit, settings: d.settings, activeT: d.active === "riverside" ? "uploaded" : d.active, transcripts: { uploaded: rv, local: lc }, tracks,
+      edit: d.edit, settings: d.settings, activeT: d.active === "local" ? "local" : "uploaded", transcripts: { uploaded: rv, local: lc }, tracks,
+      camOffsets: Object.fromEntries((d.cams || []).map((c) => [c.id, c.offset || 0])), sync: d.sync || null, arranged: d.arranged || null,
+      files: d.files || null,
       log: { events: d.events || [], sessions: d.sessions || [], listened: d.listened || [], listenedEdit: d.listenedEdit || [] },
       fromLog: true,
     };
@@ -240,64 +294,100 @@ class App {
 
   async open(o) {
     this.showLoading("Opening your files…");
-    const media = o.items.filter((x) => x.kind === "video" || x.kind === "audio");
+    const S = o.saved;
+    // the files keep the order they were first opened in, so every track keeps its id (and the edit's mutes their mic)
+    const order = new Map((S?.files || []).map((f, k) => [`${f.name}|${f.size}`, k]));
+    const rank = (x) => order.get(`${x.file.name}|${x.file.size}`) ?? 1e6;
+    const media = o.items.filter((x) => x.kind === "video" || x.kind === "audio")
+      .map((x, k) => ({ x, k })).sort((p, q) => rank(p.x) - rank(q.x) || p.k - q.k).map((e) => e.x);
     const subs = o.items.find((x) => x.kind === "subs");
-    const people = [];
-    const personIdx = (name) => {
-      const key = String(name || "").trim().toLowerCase();
-      let i = people.findIndex((p) => p.key === key || (key && similarity(p.key, key) > 0.8));
-      if (i < 0) { i = people.length; people.push({ key, name: String(name || "").trim() || `Person ${i + 1}`, color: COLORS[i % COLORS.length] }); }
-      return i;
-    };
-    const vids = media.filter((x) => x.kind === "video").slice(0, 2);
-    const auds = media.filter((x) => x.kind === "audio").slice(0, 2);
-    for (const v of vids) v.pi = personIdx(v.person);
-    for (const a of auds) a.pi = personIdx(a.person);
-    // cameras
+    // how long each file is (reopened from the list of earlier edits, the files come without it)
+    const savedFile = new Map((S?.files || []).map((f) => [`${f.name}|${f.size}`, f]));
+    for (const x of media) if (!(x.duration > 0)) x.duration = savedFile.get(`${x.file.name}|${x.file.size}`)?.duration || undefined;
+    // who has which tracks: one lane per recording, a recording that stopped and started again is one lane of takes
+    // (the transcript's length helps tell takes from recordings running together)
+    const subsDur = subs ? subs.duration || savedFile.get(`${subs.file.name}|${subs.file.size}`)?.duration || 0 : 0;
+    const plan = planTracks(media.map((x, k) => ({ id: k, kind: x.kind, name: x.file.name, person: x.person, duration: x.duration })), { session: subsDur });
+    const people = plan.people.map((p, i) => ({ name: p.name, color: COLORS[i % COLORS.length] }));
+    // cameras: one per video file
     this.cams = [];
-    for (const [k, v] of vids.entries()) {
-      this.setLoading(`Reading ${people[v.pi].name}'s video…`);
+    const camOf = new Map();
+    for (const pc of plan.cams) {
+      const v = media[pc.id];
+      this.setLoading(`Reading ${people[pc.pi].name}'s video…`);
       const url = URL.createObjectURL(v.file);
       let mp4 = null;
       try { mp4 = await parseMp4(v.file); } catch (e) { console.warn("mp4", e); }
       const vt = mp4?.tracks.find((t) => t.handler === "vide");
       let dur = vt?.duration;
       if (!dur) { const m = await videoMeta(v.file); URL.revokeObjectURL(m.url); dur = m.duration; }
-      this.cams.push({ id: "v" + k, pi: v.pi, label: people[v.pi].name, color: people[v.pi].color, file: v.file, url, mp4, fps: vt?.fps || null, width: vt?.width || 0, height: vt?.height || 0, duration: dur || 0, offset: 0 });
+      const c = { id: "v" + this.cams.length, pi: pc.pi, group: pc.group, label: people[pc.pi].name, color: people[pc.pi].color, file: v.file, url, mp4, fps: vt?.fps || null, width: vt?.width || 0, height: vt?.height || 0, duration: dur || 0, offset: 0 };
+      this.cams.push(c);
+      camOf.set(pc.id, c);
     }
+    // an edit refers to its cameras by id: each file keeps the id it had when the edit was made
+    const prevOpen = [...(S?.log?.events || [])].reverse().find((e) => e.k === "open");
+    keepIds(this.cams, prevOpen?.cams, (c) => [c.file.name], "v");
     this.fps = this.cams.find((c) => c.fps)?.fps || null;
     if (this.fps) this.fps = Math.abs(this.fps - Math.round(this.fps)) < 0.02 ? Math.round(this.fps) : Math.round(this.fps * 1000) / 1000;
-    // mics: separate audio files, else the video's own sound
-    const micFiles = [...auds];
-    for (const v of vids) if (!auds.some((a) => a.pi === v.pi)) micFiles.push(v);
-    this.mics = [];
-    for (const m of micFiles) {
-      const cam = this.cams.find((c) => c.file === m.file);
-      this.setLoading(`Opening ${people[m.pi].name}'s sound…`);
-      let src;
-      try { src = await openAudio(m.file, { mp4: cam?.mp4 || null }); }
-      catch (e) { console.warn(e); toast(`Couldn't read the sound of ${m.file.name}: ${e.message || e}`, { kind: "error", ms: 7000 }); continue; }
-      const url = cam ? cam.url : URL.createObjectURL(m.file);
-      const el = new Audio(); el.preload = "auto"; el.src = url;
-      const k = this.mics.length;
-      this.mics.push({ id: "m" + k, pi: m.pi, label: people[m.pi].name, color: people[m.pi].color, file: m.file, src, url, el, gainDb: 0, mute: false, solo: false, offset: 0, amp: 1, db: false, fromVideo: !!cam });
+    // the camera lanes: the takes of one camera share a lane; a person filmed by two cameras at once gets two
+    this.camGroups = [];
+    for (const c of this.cams) {
+      let g = this.camGroups.find((x) => x.key === c.group);
+      if (!g) { g = { key: c.group, id: c.id, pi: c.pi, label: c.label, color: c.color, cams: [] }; this.camGroups.push(g); }
+      g.cams.push(c);
     }
+    const gl = new Map();
+    for (const g of this.camGroups) { const n = gl.get(g.label) || 0; gl.set(g.label, n + 1); if (n) g.label += ` ${n + 1}`; for (const c of g.cams) { c.label = g.label; c.groupId = g.id; } }
+    // a take's audio file and its video file belong together: moving one moves the other
+    this.partners = new Map();
+    for (const [vid, aid] of Object.entries(plan.pairs)) { const v = media[vid].file, a = media[aid].file; this.partners.set(v, a); this.partners.set(a, v); }
+    // mics: the separate audio files, else the video's own sound
+    this.mics = [];
+    for (const mp of plan.mics) {
+      const parts = [];
+      for (const id of mp.parts) {
+        const x = media[id], cam = camOf.get(id);
+        this.setLoading(`Opening ${people[mp.pi].name}'s sound…`);
+        let src;
+        try { src = await openAudio(x.file, { mp4: cam?.mp4 || null }); }
+        catch (e) { console.warn(e); toast(`Couldn't read the sound of ${x.file.name}: ${e.message || e}`, { kind: "error", ms: 7000 }); continue; }
+        const url = cam ? cam.url : URL.createObjectURL(x.file);
+        const el = new Audio(); el.preload = "auto"; el.src = url;
+        parts.push({ file: x.file, src, url, el, offset: 0, fromVideo: !!cam });
+      }
+      if (!parts.length) continue;
+      const m = { id: "m" + this.mics.length, pi: mp.pi, label: people[mp.pi].name, color: people[mp.pi].color, parts, gainDb: 0, mute: false, solo: false, offset: 0, amp: 1, db: false };
+      if (parts.length === 1) Object.assign(m, { file: parts[0].file, src: parts[0].src, url: parts[0].url, el: parts[0].el, fromVideo: parts[0].fromVideo });
+      else {
+        // until the sound is read and the takes are placed by it: one after another, in file-name order
+        let at = 0;
+        for (const p of parts) { p.offset = at; at += p.src.duration; }
+        Object.assign(m, { file: null, src: new PartsSource(parts), url: null, el: null, fromVideo: parts.every((p) => p.fromVideo), takes: true });
+      }
+      this.mics.push(m);
+    }
+    // (and its mics: the mutes in the edit belong to one mic each)
+    keepIds(this.mics, prevOpen?.mics, (m) => m.parts.map((p) => p.file.name), "m");
     const labels = new Map();
     for (const m of this.mics) { const n = labels.get(m.label) || 0; labels.set(m.label, n + 1); if (n) m.label += ` ${n + 1}`; }
     if (!this.mics.length) { this.hideLoading(); dialog({ title: "No sound found", body: h("p", "None of the files had sound this browser can read. Add the audio files (.wav) or the videos (.mp4).") }); return; }
-    this.duration = Math.max(...this.mics.map((m) => m.src.duration), ...this.cams.map((c) => c.duration || 0));
+    if (plan.left.length) toast(`Left out ${plan.left.map((l) => media[l.id].file.name).join(", ")}: it sounds like everyone mixed together, and the separate mics are here.`, { ms: 9000 });
 
     // restore or start the project
-    const S = o.saved;
     renameOldTranscriptKey(S);
     this.project = {
       id: o.id, name: S?.name || o.name, editor: `device-${deviceId()}`, device: deviceId(), created: S?.created || Date.now(), updated: Date.now(), app: APP_VERSION,
-      files: o.items.map((x) => ({ name: x.file.name, size: x.file.size, lastModified: x.file.lastModified, kind: x.kind, person: x.person || null, duration: x.duration || null })),
+      files: media.concat(o.items.filter((x) => x.kind !== "video" && x.kind !== "audio")).map((x) => ({ name: x.file.name, size: x.file.size, lastModified: x.file.lastModified, kind: x.kind, person: x.person || null, duration: x.duration || null })),
       people: people.map((p) => ({ name: p.name, color: p.color })),
-      duration: this.duration,
+      duration: 0,
       transcripts: { uploaded: S?.transcripts?.uploaded || null, local: S?.transcripts?.local || null },
       ui: S?.ui || {},
+      sync: S?.sync || null,
+      arranged: S?.arranged || null,
     };
+    // where each file sits in time (lined up by the app, or moved by hand)
+    for (const c of this.cams) c.offset = Number(S?.camOffsets?.[c.id]) || 0;
     this.people = this.project.people;
     this.edit = normalizeEdit(S?.edit);
     this.settings = { ...DEFAULT_SETTINGS, ...(S?.settings || {}) };
@@ -312,7 +402,18 @@ class App {
       else if (t?.gainDb) m.legacyDb = t.gainDb;
       if (t) { m.offset = t.offset || 0; m.amp = t.amp || 1; m.db = !!t.db; }
       m.autoDb = 0; m.gainDb = m.legacyDb ?? m.trimDb;
+      if (m.takes) {
+        for (const p of m.parts) { const at = t?.parts?.[p.file.name]; if (Number.isFinite(at)) p.offset = at; }
+        m.offset = 0;
+        m.src.refresh();
+      }
     }
+    // a take's camera starts where its sound does (until the camera is lined up with the sound): the video recorded
+    // with that audio file, or the video the sound is from
+    if (!S?.camOffsets) for (const m of this.mics) for (const p of m.parts) {
+      for (const c of this.cams) if (c.file === p.file || c.file === this.partners.get(p.file)) c.offset = m.takes ? p.offset : m.offset;
+    }
+    this.duration = this.project.duration = this.fileEnd();
     this.rec = new Recorder(S?.log);
     if (subs) {
       const R = this.project.transcripts.uploaded;
@@ -342,8 +443,8 @@ class App {
     this.rec.add("open", {
       app: APP_VERSION, resumed: !!S, fromLog: !!S?.fromLog, device: this.project.device, project: this.project.name,
       files: this.project.files.map((f) => ({ name: f.name, size: f.size, kind: f.kind, person: f.person })),
-      mics: this.mics.map((m) => ({ id: m.id, label: m.label, file: m.file.name, kind: m.src.kind, sr: m.src.sr, mode: m.src.mode || null, dur: m.src.duration })),
-      cams: this.cams.map((c) => ({ id: c.id, label: c.label, file: c.file.name, fps: c.fps, dur: c.duration })),
+      mics: this.mics.map((m) => ({ id: m.id, label: m.label, file: m.parts[0].file.name, ...(m.takes ? { files: m.parts.map((p) => p.file.name) } : {}), kind: m.src.kind, sr: m.src.sr, mode: m.src.mode || null, dur: m.src.duration })),
+      cams: this.cams.map((c) => ({ id: c.id, label: c.label, lane: c.groupId, file: c.file.name, fps: c.fps, dur: c.duration })),
       duration: this.duration, cuts: this.edit.cuts.length,
     });
     this.loop();
@@ -356,23 +457,37 @@ class App {
   }
 
   async loadPeaks() {
-    const one = async (m) => {
-      const sig = `${fileSig(m.file)}|${PEAKS_VERSION}`;
+    // each file's waveform is read once (and kept in this browser); a lane of takes puts its takes' waveforms in place
+    const readPart = async (m, p, k) => {
+      const sig = `${fileSig(p.file)}|${PEAKS_VERSION}`;
       let pk = await store.getPeaks(sig);
       if (!pk) {
-        this.peaksProgress[m.id] = 0;
         const t0 = performance.now();
+        // the progress report is throttled: a late one must not bring back "Reading the sound…" after it's done
+        let reading = true;
         try {
-          pk = await buildPeaks(m.src, throttle((p) => { this.peaksProgress[m.id] = p; this.timeline.requestDraw(); this.updateStatus(); }, 250), () => !this.project);
-        } catch (e) {
-          console.error(e);
-          toast(`Couldn't read all of ${m.label}'s sound: ${e.message || e}`, { kind: "error", ms: 8000 });
-          return;
-        }
-        this.rec.add("peaks", { mic: m.id, secs: Math.round(performance.now() - t0) / 1000, kind: m.src.kind, mode: m.src.mode || null });
+          pk = await buildPeaks(p.src, throttle((f) => { if (!reading) return; this.peaksProgress[m.id] = (k + f) / m.parts.length; this.timeline.requestDraw(); this.updateStatus(); }, 250), () => !this.project);
+        } finally { reading = false; }
+        this.rec.add("peaks", { mic: m.id, file: p.file.name, secs: Math.round(performance.now() - t0) / 1000, kind: p.src.kind, mode: p.src.mode || null });
         store.putPeaks(sig, pk);
       }
-      delete this.peaksProgress[m.id];
+      p.pk = pk;
+    };
+    const one = async (m) => {
+      if (!m.parts.every((p) => p.pk)) this.peaksProgress[m.id] = 0;
+      try {
+        for (const [k, p] of m.parts.entries()) if (!p.pk) await readPart(m, p, k);
+      } catch (e) {
+        console.error(e);
+        m.peaksFailed = true;
+        this.timeline.requestDraw();
+        toast(`Couldn't read all of ${m.label}'s sound: ${e.message || e}`, { kind: "error", ms: 8000 });
+        return;
+      } finally {
+        delete this.peaksProgress[m.id];
+        this.updateStatus();
+      }
+      const pk = m.takes ? this.composeTakes(m) : m.parts[0].pk;
       this.peaks.set(m.id, pk);
       m.peak = speechPeak(pk.env);
       m.norm = displayGain(m.peak);
@@ -383,6 +498,12 @@ class App {
     this.autoLevel();
     this.timeline.setLanes(this.lanes);          // lane heads show the "shown ×N" note and the auto volume
     this.onPeaksReady();
+    this.maybeArrange();
+  }
+
+  /** the waveform of a lane of takes, each take's own waveform at its place in time */
+  composeTakes(m) {
+    return composePeaks(m.parts.map((p) => ({ pk: p.pk, offset: p.offset })), m.src.sr, m.src.n);
   }
 
   /**
@@ -426,8 +547,8 @@ class App {
     if (envs.some((e) => !e)) return;
     const thrs = envs.map(speechThreshold);
     this.envCache = { envs, thrs };
-    const trackCam = this.mics.map((m) => this.cams.find((c) => c.pi === m.pi)?.id || null);
-    this.camPlan = autoCamPlan(envs, thrs, trackCam, this.duration, this.cams.map((c) => c.id));
+    const trackCam = this.mics.map((m) => this.camGroups.find((g) => g.pi === m.pi)?.id || null);
+    this.camPlan = autoCamPlan(envs, thrs, trackCam, this.duration, this.camGroups.map((g) => g.id));
     const T = this.project.transcripts;
     const R = T.uploaded;
     if (R && !R.fit && R.words.length) {
@@ -462,6 +583,284 @@ class App {
     if (!this.envCache) return;
     assignSpeakers(words, this.envCache.envs);
     for (const w of words) w.spk = this.mics[w.spk]?.pi ?? 0;
+  }
+
+  // ================================================================ lining up the cameras with the sound
+
+  /**
+   * The clock everything is lined up to: the separate audio files (they come from one recorder or one recording app),
+   * else the first video's own sound. -> {mics, env} or null while the sound is still being read
+   */
+  syncReference() {
+    const sep = this.mics.filter((m) => !m.fromVideo);
+    const refMics = sep.length ? sep : this.mics.slice(0, 1);
+    const all = this.envs();
+    const envs = refMics.map((m) => all[this.mics.indexOf(m)]);
+    return refMics.length && envs.every(Boolean) ? { mics: refMics, env: sumEnvs(envs) } : null;
+  }
+
+  /** a camera's own sound as a loudness curve on the camera's own clock; null if it has no sound this app can read */
+  async camEnv(c, onProgress) {
+    const own = this.partOf(c.file);
+    if (own) return own.p.pk?.env || null;                   // this video is also a mic (or a take of one): its sound is read already
+    const sig = `${fileSig(c.file)}|env1`;
+    const cached = await store.getPeaks(sig);
+    if (cached instanceof Float32Array && cached.length) return cached;
+    let src = null;
+    try { src = await Mp4AudioSource.open(c.file, c.mp4 || undefined); } catch (e) { console.warn("camera sound", e); }
+    if (!src) return null;
+    const env = await buildEnv(src, onProgress, () => !this.project);
+    store.putPeaks(sig, env);
+    return env;
+  }
+
+  /** the first time a project with cameras is opened: line them up if they were started at other moments */
+  maybeAutoSync() {
+    // (an edit from before 1.1 whose cameras were moved by hand keeps them where they are)
+    if (!this.cams.length || this.project.sync || (!this.project.arranged && this.cams.some((c) => c.offset))) return;
+    this.syncCameras({ auto: true }).catch((e) => { console.warn("line up", e); this.syncStatus = ""; this.updateStatus(); });
+  }
+
+  /**
+   * Compare each camera's own sound with the reference (syncReference). Where the match is clear, the camera moves into
+   * place, together with its sound when that video is also one of the mics. auto: the check on first opening (it acts
+   * only on shifts of 80 ms or more, and says what it did, with Undo); only: one camera, asked for from its lane.
+   */
+  async syncCameras({ only = null, auto = false } = {}) {
+    if (this.syncing) return null;
+    const ref = this.syncReference();
+    if (!ref) { if (!auto) toast("Wait a moment until the sound is read."); return null; }
+    const todo = this.cams.filter((c) => (!only || c.id === only) && !ref.mics.some((m) => m.parts.some((p) => p.file === c.file)));
+    if (!todo.length) {
+      if (only) toast("Everything else is lined up to this camera's own sound, so it stays where it is.", { ms: 5000 });
+      return null;
+    }
+    this.syncing = true;
+    const results = {};
+    const t0 = performance.now();
+    try {
+      for (const [k, c] of todo.entries()) {
+        const show = (p) => { if (!this.syncing) return; this.syncStatus = `Lining up the camera${todo.length > 1 ? "s" : ""} with the sound… ${Math.round(((k + p) / todo.length) * 100)}%`; this.updateStatus(); };
+        show(0);
+        let env = null;
+        try { env = await this.camEnv(c, throttle(show, 300)); } catch (e) { if (!this.project) return null; console.warn("camera sound", e); }
+        if (!this.project) return null;
+        const r = env ? findLag(ref.env, env) : null;
+        results[c.id] = r ? { ...r } : { none: true, why: env ? "too short" : "no sound" };
+      }
+    } finally {
+      this.syncing = false;
+      this.syncStatus = "";
+      this.updateStatus();
+    }
+    const before = new Map(this.cams.map((c) => [c.id, c.offset || 0]));
+    const moved = [], unsure = [], already = [];
+    // a camera recorded with an audio file (or one take of several) already sits where that recording does
+    const placed = (c) => this.partners.has(c.file) || (this.camGroups.find((g) => g.id === c.groupId)?.cams.length || 0) > 1;
+    for (const c of todo) {
+      const r = results[c.id];
+      if (!r.sure) { unsure.push(c); continue; }
+      const d = r.lag - (c.offset || 0);
+      if ((auto && Math.abs(d) < 0.08) || Math.abs(d) < 0.01) { already.push(c); r.applied = false; continue; }
+      this.setFileOffset(c.file, r.lag);
+      r.applied = true;
+      moved.push({ c, from: before.get(c.id), to: r.lag });
+    }
+    this.project.sync = { at: Date.now(), cams: { ...(this.project.sync?.cams || {}), ...results } };
+    this.log("sync", { auto, only, ms: Math.round(performance.now() - t0), ref: ref.mics.map((m) => m.id), results });
+    this.save();
+    const undo = () => {
+      for (const { c, from } of moved) this.setFileOffset(c.file, from);
+      for (const { c } of moved) if (this.project.sync.cams[c.id]) this.project.sync.cams[c.id].undone = true;
+      this.log("sync-undo", { cams: moved.map((x) => x.c.id) });
+      this.save();
+      toast(moved.length > 1 ? "The cameras are back where they were." : "The camera is back where it was.");
+    };
+    const when = (to) => `${fmtShift(to)} ${to > 0 ? "after" : "before"} the sound`;
+    const cam = (c) => { const tk = this.takeName(c.file); return `${c.label}'s camera${tk ? ` (${tk})` : ""}`; };
+    const change = (x) => (placed(x.c) ? `moved ${fmtShift(x.to - x.from)} ${x.to > x.from ? "later" : "earlier"}` : `started ${when(x.to)}`);
+    if (moved.length) {
+      const msg = moved.length === 1 ? `Lined up ${cam(moved[0].c)} with the sound (${placed(moved[0].c) ? change(moved[0]) : `it was ${change(moved[0])}`}).`
+        : moved.length <= 3 ? `Lined up ${moved.length} cameras with the sound (${moved.map((x) => `${cam(x.c)}: ${change(x)}`).join(", ")}).`
+        : `Lined up ${moved.length} cameras with the sound.`;
+      toast(msg, { kind: "ok", ms: 10000, action: { label: "Undo", run: undo }, key: "sync" });
+    } else if (!auto && already.length) toast(`${already[0].label}'s camera already lines up with the sound.`, { ms: 4000, key: "sync" });
+    else if (!auto && unsure.length) toast(`Couldn't tell where ${unsure[0].label}'s camera lines up: its sound doesn't clearly match the mics. Move it by hand instead (right-click its lane).`, { kind: "error", ms: 9000, key: "sync" });
+    else if (auto && unsure.length) {
+      // only worth a word when the lengths suggest the files were started at different moments
+      const len = Math.max(...this.mics.map((m) => m.src.duration));
+      const off = unsure.filter((c) => !placed(c) && Math.abs((c.duration || len) - len) > 1.5);
+      if (off.length) toast(`Couldn't line up ${off[0].label}'s camera with the sound by itself. If the picture is out of step with the voices, right-click its lane to move it.`, { ms: 10000, key: "sync" });
+    }
+    return results;
+  }
+
+  /** the episode runs from 0 (where the sound starts) to where the last file ends, each file at its place in time */
+  fileEnd() {
+    return Math.max(0.001, ...this.mics.map((m) => m.src.duration + (m.offset || 0)), ...this.cams.map((c) => (c.duration || 0) + (c.offset || 0)));
+  }
+
+  /** the mic (and the take in it) a file is the sound of -> {m, p} or null */
+  partOf(file) {
+    for (const m of this.mics) { const p = m.parts.find((x) => x.file === file); if (p) return { m, p }; }
+    return null;
+  }
+
+  /** where a file sits in time now */
+  offsetOf(file) {
+    const c = this.cams.find((x) => x.file === file);
+    if (c) return c.offset || 0;
+    const o = this.partOf(file);
+    return o ? (o.m.takes ? o.p.offset : o.m.offset || 0) : 0;
+  }
+
+  /** "take 2" of a lane of takes (counted in time order), or "" */
+  takeName(file) {
+    const o = this.partOf(file);
+    if (o?.m.takes) return `take ${[...o.m.parts].sort((x, y) => x.offset - y.offset).indexOf(o.p) + 1}`;
+    const c = this.cams.find((x) => x.file === file);
+    const g = c && this.camGroups.find((x) => x.id === c.groupId);
+    return g && g.cams.length > 1 ? `take ${[...g.cams].sort((x, y) => x.offset - y.offset).indexOf(c) + 1}` : "";
+  }
+
+  /** move a file in time: its picture (if it's a camera) and its sound (if it's a mic) together */
+  setFileOffset(file, offset) { this.moveFiles([[file, offset]]); }
+
+  /** move a take in time: its audio file and its video file together */
+  moveTake(file, offset) {
+    const mate = this.partners.get(file), d = offset - this.offsetOf(file);
+    this.moveFiles(mate ? [[file, offset], [mate, this.offsetOf(mate) + d]] : [[file, offset]]);
+  }
+
+  /** [[file, offset], ...] -> every picture and sound of those files moves, then the rest follows once */
+  moveFiles(moves) {
+    let sound = false;
+    for (const [file, to] of moves) {
+      const offset = Math.round(to * 1000) / 1000;
+      for (const c of this.cams) {
+        if (c.file !== file) continue;
+        c.offset = offset;
+        const mc = this.monitor?.cams.find((x) => x.id === c.id);
+        if (mc) mc.offset = offset;
+      }
+      for (const m of this.mics) {
+        if (m.takes) { for (const p of m.parts) if (p.file === file) { p.offset = offset; m.moved = sound = true; } }
+        else if (m.file === file) { m.offset = offset; this.timeline.pcmView.delete(m.id); sound = true; }
+      }
+    }
+    for (const m of this.mics) {
+      if (!m.moved) continue;
+      delete m.moved;
+      m.src.refresh();
+      if (m.parts.every((p) => p.pk)) this.peaks.set(m.id, this.composeTakes(m));
+      this.timeline.pcmView.delete(m.id);
+    }
+    const end = this.fileEnd();
+    if (Math.abs(end - this.duration) > 0.0005) {
+      // a file that ran on past the others (or stopped short) now ends somewhere else: so does the episode
+      this.duration = this.project.duration = end;
+      this.engine.setPlan({ duration: end });
+      if (this.engine.rawNow() > end) this.engine.seek(end);
+      this.changed({ quiet: true });
+      this.timeline.clampView();
+    }
+    if (sound) this.onPeaksReady();                // who talks when (and so the automatic camera) follows the sound
+    if (this.engine.playing && !this.engine.preview) this.engine.play(this.engine.rawNow());
+    this.timeline.requestDraw();
+    this.save();
+  }
+
+  // ================================================================ placing takes in time
+
+  /** the first time: put every lane of takes where its takes happened, then line up the cameras */
+  maybeArrange() {
+    if (this.project.arranged || !this.mics.some((m) => m.takes)) { this.maybeAutoSync(); return; }
+    this.arrangeTakes({ auto: true }).catch((e) => console.warn("placing takes", e)).finally(() => this.maybeAutoSync());
+  }
+
+  /**
+   * Where each take of a lane of takes goes (arrange.js): matched to the other people's sound, or to the turns of the
+   * conversation (and the transcript). A take's video moves with its sound. Says what it did, with Undo.
+   */
+  async arrangeTakes({ only = null, auto = false } = {}) {
+    const todo = this.mics.filter((m) => m.takes && (!only || m.id === only) && m.parts.every((p) => p.pk));
+    if (!todo.length) { if (!auto) toast("Wait a moment until the sound is read."); return null; }
+    this.syncStatus = `Placing ${todo[0].label}'s takes in time…`;
+    this.updateStatus();
+    await new Promise((r) => setTimeout(r, 30));
+    if (!this.project) return null;
+    const t0 = performance.now();
+    const R = this.project.transcripts.uploaded;
+    const cues = R?.cues?.length ? R.cues : null;
+    // where every take and its video were, for Undo
+    const before = new Map();
+    for (const m of todo) for (const p of m.parts) {
+      before.set(p.file, this.offsetOf(p.file));
+      const mate = this.partners.get(p.file);
+      if (mate) before.set(mate, this.offsetOf(mate));
+    }
+    const results = {}, alone = new Set(), done = new Set(), groups = [];
+    try {
+      // when the whole session was stopped and started again, everyone's take 1 ran together, take 2 too, and so on:
+      // each such set is placed as one (all its sound at once). Then one person after another, each against the
+      // people already placed.
+      for (const { mics: G, maps } of only ? todo.map((m) => ({ mics: [m], maps: [m.parts.map((_, k) => k)] })) : takeSets(todo)) {
+        const inG = new Set(G);
+        const others = this.mics.filter((x) => !inG.has(x) && !G.some((m) => m.pi === x.pi) && this.peaks.get(x.id) && (!x.takes || done.has(x) || only))
+          .map((x) => ({ env: this.peaks.get(x.id).env, offset: x.offset || 0 }));
+        if (!others.length && !cues) for (const m of G) alone.add(m);   // nothing to compare with: one after another it is
+        const end = Math.max(0, ...this.mics.filter((x) => !inG.has(x)).map((x) => (x.offset || 0) + x.src.duration));
+        const part = (i, k) => G[i].parts[maps[i][k]];
+        const takes = G[0].parts.map((_, k) => ({ id: k, env: sumEnvs(G.map((m, i) => part(i, k).pk.env)), dur: Math.max(...G.map((m, i) => part(i, k).src.duration)) }));
+        const out = placeTakes({ takes, others, cues, end });
+        const moves = [];
+        G.forEach((m, i) => {
+          const res = [];
+          out.forEach((o, k) => {
+            const p = part(i, k), mate = this.partners.get(p.file);
+            res[maps[i][k]] = { file: p.file.name, offset: o.offset, how: o.how, snap: o.snap, sure: o.sure, r: Math.round(o.r * 1000) / 1000, ...(G.length > 1 ? { with: G.filter((x) => x !== m).map((x) => x.id) } : {}) };
+            moves.push([p.file, o.offset]);
+            if (mate) moves.push([mate, this.offsetOf(mate) + o.offset - p.offset]);
+          });
+          results[m.id] = res;
+        });
+        this.moveFiles(moves);
+        for (const m of G) done.add(m);
+        groups.push(G);
+      }
+    } finally {
+      this.syncStatus = "";
+      this.updateStatus();
+    }
+    this.project.arranged = { at: Date.now(), mics: { ...(this.project.arranged?.mics || {}), ...results } };
+    this.log("arrange", { auto, only, ms: Math.round(performance.now() - t0), results });
+    this.save();
+    const undo = () => {
+      this.moveFiles([...before.entries()]);
+      for (const m of todo) for (const r of this.project.arranged.mics[m.id] || []) r.undone = true;
+      this.log("arrange-undo", { mics: todo.map((m) => m.id) });
+      this.save();
+      toast("The takes are back where they were.");
+    };
+    // what happened, in words
+    const fix = "If the conversation sounds out of step, right-click a take to move it.";
+    const and = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}` : xs[0]);
+    // one line per set of takes placed together ("Placed Sam's and Jo's takes…")
+    const lines = groups.map((G) => {
+      const m = G[0], res = results[m.id];
+      const who = and(G.map((x) => `${x.label}'s`));
+      const each = G.length > 1 ? "everyone's " : "the ";
+      if (alone.has(m)) return `Put ${who} ${res.length} takes one after another, in file-name order.`;
+      const sorted = res.map((r) => r).sort((a, b) => a.offset - b.offset);
+      const unsure = sorted.map((r, i) => (r.sure ? null : ordinal(i + 1))).filter(Boolean);
+      const where = sorted.slice(1).map((r, i) => `${i ? "the " : each}${ordinal(i + 2)} starts at ${fmtTime(r.offset, { dec: 1 })}`).join(", ");
+      if (!unsure.length) return `Placed ${who} ${res.length} takes where they happened in the conversation${where ? ` (${where})` : ""}.`;
+      if (unsure.length === res.length) return `Couldn't tell for sure where ${who} takes go, so they're one after another, in file-name order. ${fix}`;
+      return `Placed ${who} takes, but couldn't tell for sure where the ${and(unsure)} ${unsure.length > 1 ? "go, so those follow" : "goes, so it follows"} the file-name order. ${fix}`;
+    });
+    const sure = todo.every((m) => alone.has(m) || results[m.id].every((r) => r.sure));
+    toast(lines.join(" "), { kind: sure ? "ok" : undefined, ms: 12000, action: { label: "Undo", run: undo }, key: "arrange" });
+    return results;
   }
 
   // ================================================================ derived state
@@ -892,18 +1291,29 @@ class App {
         A.engine.applyGains();
         if (final) { A.log("gain", { track: t.id, label: t.label, db, auto: t.autoDb || 0, total: t.gainDb }); A.save(); }
       },
-      nudgeTrack: async (t) => {
-        const v = await prompt(`Move ${t.label}'s mic in time`, { value: String(Math.round((t.offset || 0) * 1000)), help: "In milliseconds. Positive = later. Use this only if the mic and the video don't line up." });
+      // move a recording in time by hand. A take's sound and the video recorded with it move together (a video's own
+      // sound and its picture always do); "camera" moves only the picture, to put it in step with the sound
+      nudgeTrack: (t, part) => {
+        const p = part || t.parts[0];
+        const tk = A.takeName(p.file);
+        const what = tk ? `${t.label}'s ${tk}` : p.fromVideo ? `${t.label}'s video` : A.partners.get(p.file) ? `${t.label}'s recording` : `${t.label}'s mic`;
+        return A.cmd.nudgeFile(p.file, what, A.offsetOf(p.file), t.id, { take: true });
+      },
+      nudgeCam: (c) => { const tk = A.takeName(c.file); return A.cmd.nudgeFile(c.file, `${c.label}'s camera${tk ? ` (${tk})` : ""}`, c.offset || 0, c.id); },
+      nudgeFile: async (file, what, cur, id, { take = false } = {}) => {
+        // far into the episode (a later take), the place reads better as a time
+        const far = Math.abs(cur) >= 60;
+        const v = await prompt(`Move ${what} in time`, {
+          value: far ? fmtTime(cur, { dec: 3 }) : String(Math.round(cur * 1000)),
+          help: far ? "Where it starts in the episode: a time (like 22:42.9), seconds (“1362.9 s”) or milliseconds. Later is a bigger number."
+            : "In milliseconds (or add “s” for seconds, or a time like 1:30). A positive number makes it play later, a negative one earlier. Tip: right-click a camera’s lane to line it up with the sound automatically.",
+        });
         if (v === null) return;
-        const msv = parseFloat(v);
-        if (!Number.isFinite(msv)) return;
-        const from = t.offset || 0;
-        t.offset = msv / 1000;
-        A.log("offset", { track: t.id, label: t.label, from, to: t.offset });
-        A.timeline.pcmView.delete(t.id);
-        A.onPeaksReady();
-        if (A.engine.playing) A.engine.play(A.engine.rawNow());
-        A.save();
+        const to = parseShift(v);
+        if (to === null || Math.abs(to) > 6 * 3600) { toast("Type a number of milliseconds, like 250 or -1200 (or seconds, like 1.5 s, or a time, like 22:42.9)."); return; }
+        A.log("offset", { id, file: file.name, what, from: cur, to, ctl: "menu", take });
+        if (take) A.moveTake(file, to); else A.setFileOffset(file, to);
+        toast(Math.abs(to - cur) < 0.0005 ? "Nothing changed." : `Moved ${what} ${fmtShift(to - cur)} ${to > cur ? "later" : "earlier"}.`, { ms: 3000 });
       },
 
       playSelection: () => {
@@ -1025,7 +1435,8 @@ class App {
         A.history.push(`Cut all ${todo.length} um/uh`);
         for (const s of todo) A.cmd.decideSugg(s, d, "bulk", { bulk: true });
         A.changed();
-        toast(`Cut ${todo.length} um/uh. Undo with ⌘Z if that was too many.`, { ms: 4000 });
+        const u = A.keymap.label("undo");
+        toast(`Cut ${todo.length} um/uh.${u ? ` Too many? ${u} undoes it.` : ""}`, { ms: 6000, key: "undo", action: { label: "Undo", run: () => A.undo() } });
       },
     };
   }
@@ -1172,11 +1583,11 @@ class App {
     this.save();
   }
 
-  /** a subtitle file (.srt / .vtt) added to an open project: it becomes the imported transcript */
+  /** a transcript file (subtitles, or text / JSON with times) added to an open project: it becomes the imported transcript */
   async importTranscript(file, ctl = "button") {
     let cues;
     try { cues = parseSubtitles(await file.text()); } catch { cues = []; }
-    if (!cues.length) { toast(`“${file.name}” has no subtitles this app can read (.srt or .vtt).`, { kind: "error", ms: 5000 }); return; }
+    if (!cues.length) { toast(`“${file.name}” has no transcript this app can read: subtitles (.srt, .vtt, .sbv, .ass), or a transcript with times in it (.txt or .json).`, { kind: "error", ms: 6000 }); return; }
     const T = this.project.transcripts;
     if (T.uploaded?.words?.length) {
       const ok = await dialog({ title: "Replace the imported transcript?", body: h("p", `This project already has “${T.uploaded.name}”. Spelling fixes made in it are dropped; your cuts stay.`), buttons: [{ label: "Cancel", value: false }, { label: "Replace", value: true, primary: true }] });
@@ -1196,7 +1607,7 @@ class App {
   }
 
   pickTranscriptFile() {
-    const inp = h("input", { type: "file", accept: ".srt,.vtt,text/vtt,application/x-subrip" });
+    const inp = h("input", { type: "file", accept: ".srt,.vtt,.sbv,.ass,.ssa,.txt,.json,text/vtt,application/x-subrip" });
     inp.addEventListener("change", () => { if (inp.files[0]) this.importTranscript(inp.files[0]); });
     inp.click();
   }
@@ -1243,7 +1654,7 @@ class App {
     this.timeline = new Timeline(this, tl);
     const laneH = this.project.ui.laneH || {};
     this.lanes = [
-      ...this.cams.map((c) => ({ id: c.id, kind: "cam", label: c.label, color: c.color, h: laneH[c.id] || 46, ref: c })),
+      ...this.camGroups.map((g) => ({ id: g.id, kind: "cam", label: g.label, color: g.color, h: laneH[g.id] || 46, ref: g.cams[0], group: g })),
       { id: "words", kind: "words", label: "Words", h: laneH.words || 28, sub: this.activeT === "local" ? "automatic" : "imported" },
       // mic lanes share whatever height is left until someone drags one (then it keeps that height)
       ...this.mics.map((m) => ({ id: m.id, kind: "mic", label: m.label, color: m.color, h: laneH[m.id] || 92, auto: !laneH[m.id], ref: m })),
@@ -1290,12 +1701,12 @@ class App {
   buildCamBar() {
     const bar = $("#cambar");
     bar.replaceChildren();
-    bar.classList.toggle("hidden", this.cams.length < 2);
-    if (this.cams.length < 2) return;
-    const opts = [["auto", "Auto", "Shows whoever is talking", "camAuto"], ["both", "Side by side", "Both cameras next to each other", "camBoth"],
-      ...this.cams.slice(0, 2).map((c, k) => [c.id, c.label, `Only ${c.label}'s camera`, k ? "cam2" : "cam1"])];
+    bar.classList.toggle("hidden", this.camGroups.length < 2);
+    if (this.camGroups.length < 2) return;
+    const opts = [["auto", "Auto", "Shows whoever is talking", "camAuto"], ["both", "Side by side", this.camGroups.length > 2 ? "All the cameras next to each other" : "Both cameras next to each other", "camBoth"],
+      ...this.camGroups.map((g, k) => [g.id, g.label, `Only ${g.label}'s camera`, k < 4 ? `cam${k + 1}` : null])];
     this.camLabel = h("span.cb-label", "Camera");
-    this.camSegs = h("div.segs.cb-segs", opts.map(([v, l, tip, key]) => this.keyBtn(".seg", key, tip, () => this.chooseCam(v, "button"), l)));
+    this.camSegs = h("div.segs.cb-segs", opts.map(([v, l, tip, key]) => key ? this.keyBtn(".seg", key, tip, () => this.chooseCam(v, "button"), l) : h("button.seg", { title: tip, "aria-label": tip, "data-cam": v, onclick: () => this.chooseCam(v, "button") }, l)));
     this.camNote = h("span.cb-note");
     bar.append(h("span.cb-ic", icon("camera", 15)), this.camLabel, this.camSegs, this.camNote);
     this.updateCamBar();
@@ -1303,7 +1714,7 @@ class App {
 
   /** the camera buttons act on the selected part when something is selected, else on the whole video */
   chooseCam(v, ctl) {
-    if (this.cams.length < 2) return;
+    if (this.camGroups.length < 2) return;
     const s = this.sel;
     if (s && s.b - s.a > 0.05) this.cmd.setCam(v, ctl);
     else this.cmd.setCamMode(v, ctl);
@@ -1325,9 +1736,9 @@ class App {
       const n = this.edit.cams.length;
       this.camNote.replaceChildren(h("span.dim", n ? `whole video · ${n} part${n > 1 ? "s" : ""} set by hand` : "whole video · select a part to change only that"));
     }
-    for (const b of this.camSegs.children) b.classList.toggle("on", b.dataset.key && this.camValueOf(b) === cur);
+    for (const b of this.camSegs.children) b.classList.toggle("on", this.camValueOf(b) === cur);
   }
-  camValueOf(btn) { const i = [...this.camSegs.children].indexOf(btn); return ["auto", "both", ...this.cams.slice(0, 2).map((c) => c.id)][i]; }
+  camValueOf(btn) { const i = [...this.camSegs.children].indexOf(btn); return ["auto", "both", ...this.camGroups.map((g) => g.id)][i]; }
 
   buildTransport() {
     this.playBtn = this.keyBtn(".tbtn.play", "play", "Play / pause", () => this.togglePlay("button"), icon("play", 18));
@@ -1398,6 +1809,7 @@ class App {
     const reading = Object.entries(this.peaksProgress);
     let s = "";
     if (reading.length) s = `Reading the sound… ${Math.round((reading.reduce((x, [, p]) => x + p, 0) / reading.length) * 100)}%`;
+    else if (this.syncStatus) s = this.syncStatus;
     else if (this.localJob?.running && this.localStatus) s = this.localStatus;
     this.statusEl.textContent = s;
   }
@@ -1441,7 +1853,7 @@ class App {
     const E = this.engine;
     const raw = E.rawNow(), playing = E.playing;
     const inCut = !!cutAt(this.edit, raw) && !(playing && E.mode === "edit" && !E.preview);
-    this.monitor.frame(raw, playing, { camChoice: this.camChoice, inCut });
+    this.monitor.frame(raw, playing, { camsAt: this.camsAt, inCut });
     this.captions.frame(raw);
     this.timeline.tick(playing);
     const W = this.words();
@@ -1511,7 +1923,7 @@ class App {
   keyActions() {
     const step = (d) => { if (this.engine.playing) this.engine.pause(); this.jump(d, "key-step"); };
     const frame = () => 1 / (this.fps || 25);
-    const cam = (k) => () => { const v = ["auto", "both", ...this.cams.map((c) => c.id)][k]; if (v && this.cams.length > 1) this.chooseCam(v, "key"); };
+    const cam = (k) => () => { const v = ["auto", "both", ...this.camGroups.map((g) => g.id)][k]; if (v && this.camGroups.length > 1) this.chooseCam(v, "key"); };
     return (this._ka ||= {
       play: () => this.togglePlay("key"),
       back5: () => this.jump(-5, "key"), fwd5: () => this.jump(5, "key"),
@@ -1536,7 +1948,7 @@ class App {
       timelineView: () => this.timeline.setView(this.timeline.view === "cuts" ? "edit" : "cuts"),
       follow: () => this.timeline.toggleFollow(),
       captions: () => this.toggleCaptions("key"),
-      camAuto: cam(0), camBoth: cam(1), cam1: cam(2), cam2: cam(3),
+      camAuto: cam(0), camBoth: cam(1), cam1: cam(2), cam2: cam(3), cam3: cam(4), cam4: cam(5),
       find: () => this.transcript.focusSearch(),
       export: () => openExport(this),
       save: () => { this.saveNow(); toast("Saved. Your work is also saved automatically as you go."); },
@@ -1581,7 +1993,7 @@ class App {
       ed.classList.remove("drop-over");
       const f = [...(e.dataTransfer?.files || [])][0];
       if (!f) return;
-      if (/\.(srt|vtt)$/i.test(f.name)) this.importTranscript(f, "drop");
+      if (/\.(srt|vtt|sbv|ass|ssa|txt|json)$/i.test(f.name)) this.importTranscript(f, "drop");
       else toast("To edit other recordings, close this project (house button, top right) and start a new one.", { ms: 5000 });
     });
   }
@@ -1592,9 +2004,14 @@ class App {
     return {
       id: P.id, name: P.name, editor: P.editor, created: P.created, updated: Date.now(), app: APP_VERSION,
       files: P.files, people: P.people, duration: this.duration,
-      tracks: Object.fromEntries(this.mics.map((m) => [m.id, m.legacyDb != null ? { gainDb: m.legacyDb, offset: m.offset || 0, amp: m.amp || 1, db: !!m.db } : { gainDb: m.gainDb || 0, trimDb: m.trimDb || 0, autoDb: m.autoDb || 0, offset: m.offset || 0, amp: m.amp || 1, db: !!m.db }])),
+      tracks: Object.fromEntries(this.mics.map((m) => [m.id, {
+        ...(m.legacyDb != null ? { gainDb: m.legacyDb } : { gainDb: m.gainDb || 0, trimDb: m.trimDb || 0, autoDb: m.autoDb || 0 }),
+        offset: m.offset || 0, amp: m.amp || 1, db: !!m.db,
+        ...(m.takes ? { parts: Object.fromEntries(m.parts.map((p) => [p.file.name, p.offset])) } : {}),
+      }])),
       transcripts: P.transcripts, activeT: this.activeT,
       edit: this.edit, settings: this.settings, ui: P.ui,
+      camOffsets: Object.fromEntries(this.cams.map((c) => [c.id, c.offset || 0])), sync: P.sync || null, arranged: P.arranged || null,
       log: this.rec.toJSON(),
     };
   }
@@ -1662,8 +2079,10 @@ class App {
             sec("Cut with the words", h("p", "Select words in the transcript (click, drag or Shift-click) and press ", k("cut"), ". Cut words turn red and are skipped when you play. To bring words back, select them and press ", k("restore"), ".")),
             sec("Cut on the timeline", h("p", "Drag across the timeline and press ", k("cut"), ". Drag the edge of a red cut to move it. Or split (", k("split"), ") before and after a part, click the piece in between and press ", k("cut"), ".")),
             sec("Fine-tune a cut", h("p", "Double-click a cut, or press ", k("fineTune"), ". You see the sound right before and after it, can move each edge by the millisecond and listen to the join until it sounds natural.")),
-            sec("Two mics", h("p", "Each mic has its own lane with volume, mute (M) and solo (S). Automatic volume evens out the voices (Settings). To silence one mic somewhere, like a cough, select that part on its lane and press ", k("muteMic"), ". Drag the line under a lane to make it taller or shorter.")),
-            sec("Cameras", h("p", "Under the video: Auto shows whoever is talking, Side by side shows both, or pick one person. With a part selected, the buttons change only that part.")),
+            sec("Mics", h("p", "Each mic has its own lane with volume, mute (M) and solo (S). Automatic volume evens out the voices (Settings). To silence one mic somewhere, like a cough, select that part on its lane and press ", k("muteMic"), ". Drag the line under a lane to make it taller or shorter."),
+              h("p", "A recording that was stopped and started again is one lane: each take sits where it happened in the conversation. Right-click a take to move it.")),
+            sec("Cameras", h("p", "Under the video: Auto shows whoever is talking, Side by side shows everyone, or pick one person. With a part selected, the buttons change only that part."),
+              h("p", "A camera that was started earlier or later than the sound is lined up by itself when you first open the files. To do it again, or to move a camera by hand, right-click its lane.")),
             sec("Spelling and captions", h("p", "Double-click a word to fix its spelling; the captions follow. ", k("captions"), " turns captions on or off, and Aa changes how they look.")),
             sec("Saving and exporting", h("p", "Your work is saved in this browser as you go. Export (top right) makes the finished video with all of it applied."))),
           h("div",

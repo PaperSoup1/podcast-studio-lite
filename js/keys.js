@@ -40,6 +40,8 @@ export const KEY_ACTIONS = [
   ["camBoth", "Camera: side by side", "View", ["2"]],
   ["cam1", "Camera: first person", "View", ["3"]],
   ["cam2", "Camera: second person", "View", ["4"]],
+  ["cam3", "Camera: third person", "View", ["5"]],
+  ["cam4", "Camera: fourth person", "View", ["6"]],
   ["find", "Find in the transcript", "Other", ["Mod+F"]],
   ["export", "Export", "Other", ["Mod+E"]],
   ["save", "Save now", "Other", ["Mod+S"]],

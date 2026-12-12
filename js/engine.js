@@ -11,7 +11,7 @@ export class Engine extends Emitter {
   constructor() {
     super();
     this.ctx = null;
-    this.tracks = [];               // {id, src, url, gainDb, mute, solo, offset, node, meter, el}
+    this.tracks = [];               // {id, src, url, gainDb, mute, solo, offset, node, meter, el, parts?}
     this.duration = 0;
     this.mode = "edit";
     this.segments = [[0, 0]];
@@ -48,7 +48,10 @@ export class Engine extends Emitter {
     t.node.connect(t.meter);
     t.meter.connect(this.master);
     // fast playback (media elements) goes through the same volume and limiter, so a boosted mic stays boosted
-    if (t.el && !t.elNode) { try { t.elNode = this.ctx.createMediaElementSource(t.el); t.elNode.connect(t.node); } catch (e) { console.warn("media element", e); } }
+    for (const p of players(t)) {
+      if (p.wired) continue;
+      try { p.node = this.ctx.createMediaElementSource(p.el); p.node.connect(t.node); p.wired = true; } catch (e) { console.warn("media element", e); }
+    }
     this.applyGains();
   }
 
@@ -64,7 +67,7 @@ export class Engine extends Emitter {
     for (const t of this.tracks) {
       const g = t.mute || (anySolo && !t.solo) ? 0 : dbToGain(t.gainDb || 0);
       if (t.node && this.ctx) t.node.gain.setTargetAtTime(g, this.ctx.currentTime, 0.01);
-      if (t.el) t.el.volume = t.elNode ? (g > 0 ? 1 : 0) : clamp(g, 0, 1);
+      for (const p of players(t)) p.el.volume = p.wired ? (g > 0 ? 1 : 0) : clamp(g, 0, 1);
     }
   }
 
@@ -282,39 +285,46 @@ export class Engine extends Emitter {
   // ------------------------------------------------------------ fast (media elements, pitch kept)
 
   _startFast(from) {
-    const els = this.tracks.filter((t) => t.el);
+    // every take of every mic has its own player; each plays while the playhead is inside it
+    const P = this.tracks.flatMap((t) => players(t).map((p) => ({ ...p, t })));
     const rate = this.rate;
     const gen = this.gen;
-    for (const t of els) {
-      t.el.playbackRate = rate;
-      t.el.preservesPitch = true; t.el.mozPreservesPitch = true; t.el.webkitPreservesPitch = true;
-      t.el.currentTime = Math.max(0, from - (t.offset || 0));
+    const inside = (p, raw) => raw >= p.at() - 0.05 && raw < p.at() + p.dur;
+    for (const p of P) {
+      p.el.playbackRate = rate;
+      p.el.preservesPitch = true; p.el.mozPreservesPitch = true; p.el.webkitPreservesPitch = true;
+      p.el.currentTime = Math.max(0, from - p.at());
     }
-    const lead = els[0];
-    let last = from;
+    const wall0 = performance.now();
+    let last = from, lastWall = wall0;
+    const lead = () => P.find((p) => !p.el.paused && !p.el.seeking && inside(p, p.el.currentTime + p.at()));
     const fast = {
-      clock: () => (lead ? lead.el.currentTime + (lead.offset || 0) : last),
-      stop: () => { for (const t of els) t.el.pause(); cancelAnimationFrame(fast.raf); },
+      // the clock: a player that's running, else the wall clock (between takes nothing plays)
+      clock: () => { const p = lead(); return p ? p.el.currentTime + p.at() : last + ((performance.now() - lastWall) / 1000) * rate; },
+      stop: () => { for (const p of P) p.el.pause(); cancelAnimationFrame(fast.raf); },
     };
     const step = () => {
       if (gen !== this.gen) return;
-      const raw = fast.clock();
-      last = raw;
+      let raw = fast.clock();
       if (this.mode === "edit") {
         const s = this.segments;
         const i = lowerBound(s, (x) => x[1] > raw + 0.01);
         if (i >= s.length) { this._raw = this.duration; this._stopAll(); this.emit("state", { playing: false, raw: this._raw, ended: true }); this.emit("ended", {}); return; }
-        if (s[i][0] > raw + 0.02) for (const t of els) t.el.currentTime = Math.max(0, s[i][0] - (t.offset || 0));
+        if (s[i][0] > raw + 0.02) { raw = s[i][0]; for (const p of P) if (inside(p, raw)) p.el.currentTime = Math.max(0, raw - p.at()); }
       }
-      for (const t of els) {                       // mic mutes (approximate at this speed)
-        const r = raw;
-        const muted = this.mutes.some((m) => m.track === t.id && r >= m.a && r < m.b);
-        t.el.muted = muted;
+      last = raw; lastWall = performance.now();
+      for (const p of P) {
+        if (!inside(p, raw)) { if (!p.el.paused) p.el.pause(); continue; }
+        const want = raw - p.at();
+        if (p.el.paused) { p.el.currentTime = Math.max(0, want); p.el.playbackRate = rate; p.el.play().catch(() => {}); }
+        else if (Math.abs(p.el.currentTime - want) > 0.3) p.el.currentTime = Math.max(0, want);
+        // mic mutes (approximate at this speed)
+        p.el.muted = this.mutes.some((m) => m.track === p.t.id && raw >= m.a && raw < m.b);
       }
       if (raw >= this.duration - 0.02) { this._ended(); return; }
       fast.raf = requestAnimationFrame(step);
     };
-    Promise.all(els.map((t) => t.el.play().catch(() => {}))).then(() => { if (gen === this.gen) fast.raf = requestAnimationFrame(step); });
+    Promise.all(P.filter((p) => inside(p, from)).map((p) => p.el.play().catch(() => {}))).then(() => { if (gen === this.gen) fast.raf = requestAnimationFrame(step); });
     this.fast = fast;
   }
 
@@ -353,6 +363,16 @@ export class Engine extends Emitter {
     }
     return out;
   }
+}
+
+/**
+ * the browser players of a track (fast playback): one per take, each with where it sits in time (read live, so a
+ * take that moves is followed) -> [{el, at(), dur, wired}]
+ */
+function players(t) {
+  if (t.parts?.length > 1) return t.parts.filter((p) => p.el).map((p) => (p.player ||= { el: p.el, at: () => p.offset, dur: p.src.duration }));
+  // (a recording rests once it has run out, instead of being asked to play past its end on every frame)
+  return t.el ? [(t.player ||= { el: t.el, at: () => t.offset || 0, dur: t.src?.duration || Infinity })] : [];
 }
 
 /** sample x at positions p0 + k*step (k = 0..n-1), linear interpolation */

@@ -5,9 +5,9 @@
 // Plus waveform peaks (several zoom levels) and a 10 ms loudness envelope per track.
 
 const EXT = (n) => (String(n).toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || "";
-export const VIDEO_EXT = ["mp4", "mov", "m4v", "webm", "mkv"];
-export const AUDIO_EXT = ["wav", "wave", "mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "aif", "aiff", "caf"];
-export const SUB_EXT = ["srt", "vtt"];
+export const VIDEO_EXT = ["mp4", "mov", "m4v", "webm", "mkv", "3gp"];
+export const AUDIO_EXT = ["wav", "wave", "bwf", "mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "weba", "aif", "aiff", "aifc", "caf"];
+export const SUB_EXT = ["srt", "vtt", "sbv", "ass", "ssa"];
 
 export function classify(file) {
   const e = EXT(file.name);
@@ -20,19 +20,7 @@ export function classify(file) {
   return null;
 }
 
-/**
- * person name from a file name. Recording apps often name tracks "<app>_<person>_raw-audio_<room>_1234.wav":
- * the part between the first "_" and "_raw" / "_edit" / "_processed" is the person.
- */
-export function personFromName(name) {
-  const base = String(name).replace(/\.[^.]+$/, "");
-  const rv = base.match(/^[a-z0-9]+_(.+?)_(?:raw|edit|magic|processed|enhanced)[-_]/i);
-  if (rv) return rv[1].replace(/[_-]+/g, " ").trim();
-  return base
-    .replace(/[_\-.]+/g, " ")         // first, so "sam_video" splits into words ("_" counts as a letter for \b)
-    .replace(/\b(raw|audio|video|cfr|vfr|track|mic|cam|camera|final|export|edit|copy|take|proxy|\d+)\b/gi, " ")
-    .replace(/\s+/g, " ").trim();
-}
+export { personFromName } from "./intake.js";
 
 // ---------------------------------------------------------------- block cache (1 s blocks, LRU)
 
@@ -518,10 +506,62 @@ export class DecodedSource extends Source {
   }
 }
 
+/** sample x at positions p0 + k*step (k = 0..n-1), linear interpolation */
+function interp(x, p0, step, n) {
+  const out = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    const p = p0 + k * step, i = Math.floor(p), f = p - i;
+    out[k] = (x[i] || 0) * (1 - f) + (x[i + 1] || 0) * f;
+  }
+  return out;
+}
+
+/**
+ * The takes of one recording heard as one: each part [{src, offset}] plays from its place on the episode's clock
+ * (seconds), silence in between. Offsets are read each time, so moving a take needs only refresh().
+ */
+export class PartsSource {
+  constructor(parts) {
+    this.parts = parts;
+    this.kind = "takes"; this.mode = null;
+    const srs = parts.map((p) => p.src.sr);
+    this.sr = srs.sort((a, b) => srs.filter((x) => x === b).length - srs.filter((x) => x === a).length)[0] || 48000;
+    this.channels = 1;
+    this.refresh();
+  }
+  /** after a take moved: where the recording ends now */
+  refresh() {
+    const end = Math.max(0.001, ...this.parts.map((p) => p.offset + p.src.duration));
+    this.n = Math.ceil(end * this.sr);
+    this.duration = this.n / this.sr;
+  }
+  async _read(s0, s1, raw) {
+    const out = new Float32Array(Math.max(0, s1 - s0));
+    if (!out.length) return out;
+    await Promise.all(this.parts.map(async (p) => {
+      const ps = p.src, k = ps.sr / this.sr;
+      const a = Math.round(p.offset * this.sr), b = a + Math.round(ps.duration * this.sr);
+      const lo = Math.max(s0, a), hi = Math.min(s1, b);
+      if (hi <= lo) return;
+      let pcm;
+      if (ps.sr === this.sr) pcm = await (raw ? ps.readRaw(lo - a, hi - a) : ps.readSamples(lo - a, hi - a));
+      else {
+        const q0 = Math.floor((lo - a) * k) - 1;
+        pcm = interp(await ps.readSamples(q0, Math.ceil((hi - a) * k) + 2), (lo - a) * k - q0, k, hi - lo);
+      }
+      out.set(pcm.length > hi - lo ? pcm.subarray(0, hi - lo) : pcm, lo - s0);
+    }));
+    return out;
+  }
+  readSamples(s0, s1) { return this._read(Math.round(s0), Math.round(s1), false); }
+  read(t0, t1) { return this.readSamples(Math.round(t0 * this.sr), Math.round(t1 * this.sr)); }
+  readRaw(s0, s1) { return this._read(s0, s1, true); }
+}
+
 /** best way to read this file's audio */
 export async function openAudio(file, { mp4 = null, onProgress } = {}) {
   const e = EXT(file.name);
-  if (e === "wav" || e === "wave" || file.type === "audio/wav" || file.type === "audio/x-wav") {
+  if (e === "wav" || e === "wave" || e === "bwf" || file.type === "audio/wav" || file.type === "audio/x-wav") {
     const w = await WavSource.open(file);
     if (w) return w;
   }
@@ -573,6 +613,11 @@ export async function buildPeaks(src, onProgress, isCancelled) {
     const a = Math.round(f * envLen), b = Math.min(n, Math.round((f + 1) * envLen));
     env[f] = Math.sqrt(env[f] / Math.max(1, b - a));
   }
+  return { sr, n, levels: peakLevels(mn, mx), env };
+}
+
+/** the finest min/max level plus coarser ones (4x each) down to ~2000 values */
+function peakLevels(mn, mx) {
   const levels = [{ spp: PEAK_BASE, mn, mx }];
   while (levels[levels.length - 1].mn.length > 2000) {
     const p = levels[levels.length - 1];
@@ -585,7 +630,54 @@ export async function buildPeaks(src, onProgress, isCancelled) {
     }
     levels.push({ spp: p.spp * 4, mn: a, mx: b });
   }
-  return { sr, n, levels, env };
+  return levels;
+}
+
+/**
+ * The waveform of a recording made of takes, from each take's own waveform: parts [{pk, offset}] on a clock of n
+ * samples at sr (silence between the takes). Nothing is read again when a take moves.
+ */
+export function composePeaks(parts, sr, n) {
+  const nb = Math.ceil(n / PEAK_BASE);
+  const mn = new Int16Array(nb), mx = new Int16Array(nb);
+  const envN = Math.ceil(n / (sr * ENV_HOP)), env = new Float32Array(envN);
+  for (const { pk, offset } of parts) {
+    if (!pk) continue;
+    const L0 = pk.levels[0], k = sr / pk.sr, base = offset * sr;
+    for (let j = 0; j < L0.mn.length; j++) {
+      // the bins this one covers (more than one when the take was recorded at a lower sample rate)
+      const i0 = Math.floor((base + j * PEAK_BASE * k) / PEAK_BASE);
+      const i1 = Math.max(i0, Math.ceil((base + (j + 1) * PEAK_BASE * k) / PEAK_BASE) - 1);
+      for (let i = Math.max(0, i0); i <= Math.min(nb - 1, i1); i++) {
+        if (L0.mn[j] < mn[i]) mn[i] = L0.mn[j];
+        if (L0.mx[j] > mx[i]) mx[i] = L0.mx[j];
+      }
+    }
+    const f0 = Math.round(offset / ENV_HOP);
+    for (let f = 0; f < pk.env.length; f++) { const g = f + f0; if (g >= 0 && g < envN && pk.env[f] > env[g]) env[g] = pk.env[f]; }
+  }
+  return { sr, n, levels: peakLevels(mn, mx), env };
+}
+
+/** only the loudness (10 ms RMS), in one pass: a camera's own sound, to line it up with the mics */
+export async function buildEnv(src, onProgress, isCancelled) {
+  const { sr, n } = src;
+  const envLen = sr * ENV_HOP, envN = Math.max(1, Math.ceil(n / envLen));
+  const env = new Float32Array(envN);
+  const CH = Math.round(sr * 12);
+  for (let s0 = 0; s0 < n; s0 += CH) {
+    if (isCancelled?.()) throw new Error("cancelled");
+    const s1 = Math.min(n, s0 + CH);
+    const pcm = await src.readRaw(s0, s1);
+    for (let i = 0; i < pcm.length; i++) env[Math.min(envN - 1, Math.floor((s0 + i) / envLen))] += pcm[i] * pcm[i];
+    onProgress?.(s1 / n);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  for (let f = 0; f < envN; f++) {
+    const a = Math.round(f * envLen), b = Math.min(n, Math.round((f + 1) * envLen));
+    env[f] = Math.sqrt(env[f] / Math.max(1, b - a));
+  }
+  return env;
 }
 
 /** min/max of the peaks for samples [s0, s1) (values -1..1), using the coarsest level that's still fine enough */

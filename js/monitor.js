@@ -1,5 +1,5 @@
-// The video side: the monitor (exactly what the export will show: the chosen camera or both side by side, and the
-// captions), automatic camera switching, and the filmstrip pictures for the timeline.
+// The video side: the monitor (exactly what the export will show: the chosen camera, or all of them side by side, and
+// the captions), automatic camera switching, and the filmstrip pictures for the timeline.
 import { h, clamp, lowerBound } from "./util.js";
 import { HOP } from "./timing.js";
 import { icon } from "./icons.js";
@@ -141,10 +141,11 @@ export class Monitor {
     this.stage.append(captionsEl, this.flash);
     this.root.append(this.stage);
     this.shown = "";
-    // the picture keeps the first camera's shape (16:9 when unknown), like the exported video
-    const c0 = cams[0];
+    // the picture keeps the shape of the sharpest camera (16:9 when unknown), like the exported video
+    const k0 = cams.reduce((b, c, k) => ((c.height || 0) > (cams[b].height || 0) ? k : b), 0);
+    const c0 = cams[k0];
     this.aspect = c0?.width && c0?.height ? c0.width / c0.height : 16 / 9;
-    if (c0 && !(c0.width && c0.height)) this.cams[0].els[0].addEventListener("loadedmetadata", (e) => { const v = e.target; if (v.videoWidth) { this.aspect = v.videoWidth / v.videoHeight; this.fit(); } }, { once: true });
+    if (c0 && !(c0.width && c0.height)) this.cams[k0].els[0].addEventListener("loadedmetadata", (e) => { const v = e.target; if (v.videoWidth) { this.aspect = v.videoWidth / v.videoHeight; this.fit(); } }, { once: true });
     new ResizeObserver(() => this.fit()).observe(root);
   }
 
@@ -158,24 +159,17 @@ export class Monitor {
     this.stage.style.setProperty("--stage-h", `${Math.floor(hh)}px`);
   }
 
-  /** which cameras the result shows at raw t */
-  _want(raw, camChoice) {
-    if (this.cams.length <= 1) return this.cams.map((c) => c.id);
-    const c = camChoice(raw);
-    return c === "both" || !c ? this.cams.map((x) => x.id) : [c];
-  }
-
-  /** call every animation frame */
-  frame(raw, playing, { camChoice, inCut }) {
-    const want = this._want(raw, camChoice);
+  /** call every animation frame. camsAt(raw) -> the camera files the result shows then */
+  frame(raw, playing, { camsAt, inCut }) {
+    const want = this.cams.length ? camsAt(raw) : [];
     const key = want.join(",");
     if (key !== this.shown) {
       this.shown = key;
-      this.stage.dataset.n = String(want.length);
+      this.stage.dataset.n = String(Math.min(want.length, 9));
       for (const c of this.cams) {
         const i = want.indexOf(c.id);
         c.box.classList.toggle("off", i < 0);
-        c.box.style.order = String(i < 0 ? 9 : i);
+        c.box.style.order = String(i < 0 ? 99 : i);
       }
     }
     this.flash.classList.toggle("on", !!inCut);
@@ -186,12 +180,20 @@ export class Monitor {
     const eng = this.engine;
     const t = raw - (c.offset || 0);
     let el = c.els[c.active];
-    if (!playing) {
+    // a take that isn't running now (and won't for a while) rests: no decoding in the background
+    if (c.duration && (t < -3 || t > c.duration + 1)) {
       for (const e of c.els) if (!e.paused) e.pause();
       c.prepared = -1;
-      if (!c.seekBusy && Math.abs(el.currentTime - t) > 0.02 && el.readyState >= 1) {
+      return;
+    }
+    // stopped, or a camera that starts in a moment: its picture waits at the right frame (the first one, until then)
+    if (!playing || t < 0) {
+      for (const e of c.els) if (!e.paused) e.pause();
+      c.prepared = -1;
+      const tt = clamp(t, 0, (el.duration || 1e9) - 0.01);
+      if (!c.seekBusy && Math.abs(el.currentTime - tt) > 0.02 && el.readyState >= 1) {
         c.seekBusy = true;
-        el.currentTime = clamp(t, 0, (el.duration || 1e9) - 0.01);
+        el.currentTime = tt;
         const done = () => { c.seekBusy = false; el.removeEventListener("seeked", done); };
         el.addEventListener("seeked", done);
         setTimeout(done, 400);

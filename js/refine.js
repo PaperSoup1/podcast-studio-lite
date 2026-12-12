@@ -78,7 +78,7 @@ export class RefinePanel {
     const E = {
       edge, c, val, moved,
       box: h("div.rf-edge", { "data-edge": edge, onpointerdown: () => this.setActive(edge) },
-        h("div.rf-edge-head", h("b", title), h("span.dim", ` - ${sub}`), h("div.rf-spacer"), val, moved),
+        h("div.rf-edge-head", h("b", title), h("span.dim", ` · ${sub}`), h("div.rf-spacer"), val, moved),
         c,
         h("div.rf-nudges",
           h("button.nudge", { title: "1 video frame earlier", onclick: () => this.nudge(edge, -frame(), "nudge-frame") }, "−1 fr"),
@@ -126,7 +126,7 @@ export class RefinePanel {
     if (c !== this.cut) { this.cut = c; A.refineCutId = c.id; }
     const i = A.edit.cuts.indexOf(c);
     this.counter.textContent = `${i + 1} of ${A.edit.cuts.length}`;
-    const how = c.via === "text" ? "made from the transcript" : c.via === "suggest" ? "a suggestion you cut" : "made on the timeline";
+    const how = { text: "made from the transcript", suggest: "a suggestion you cut", bulk: "from “Cut all fillers”", pause: "a pause you cut", piece: "a piece you split off" }[c.via] || "made on the timeline";
     this.headInfo.replaceChildren(h("b", `${fmtTime(c.a, { dec: 3 })} – ${fmtTime(c.b, { dec: 3 })}`), h("span.dim", ` · removes ${fmtDur(c.b - c.a)} · ${how}`));
     for (const b of this.xfBtns) b.classList.toggle("on", XF[this.xfBtns.indexOf(b)] === (c.xf ?? 10));
     this.edgeA.box.classList.toggle("active", this.active === "a");
