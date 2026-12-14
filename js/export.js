@@ -6,6 +6,8 @@ import { LOG_FORMAT, LOG_VERSION } from "./log.js";
 import { APP_NAME, APP_VERSION } from "./version.js";
 import { REASON_LABEL } from "./suggest.js";
 import { applyMutes, interp } from "./engine.js";
+import { readFiltered, applyCurve } from "./voice.js";
+import { LoudnessMeter, TruePeak, Limiter } from "./loudness.js";
 
 /** "about 25 min" - how long someone worked, said the way a person would */
 function workSpan(sec) {
@@ -307,25 +309,26 @@ function wavHeader(n, sr, ch = 1) {
   return b;
 }
 
-/**
- * Soft limiter for the final mix: below -1 dBFS nothing changes; above it, peaks are rounded off smoothly instead of
- * clipping (a voice raised 30 dB by the automatic volume can't crackle).
- */
-export function limit(pcm, ceiling = 0.89) {
-  const room = 1 - ceiling;
-  for (let i = 0; i < pcm.length; i++) {
-    const v = pcm[i], a = Math.abs(v);
-    if (a > ceiling) pcm[i] = Math.sign(v) * (ceiling + room * Math.tanh((a - ceiling) / room));
-  }
-  return pcm;
-}
+/** export loudness choices: target = loudness on a stereo player (LUFS); a mono file is made 3 dB lower (AES TD1004) */
+export const LOUDNESS = [
+  { id: "-14", target: -14, label: "−14 LUFS", hint: "video sites and streaming services" },
+  { id: "-16", target: -16, label: "−16 LUFS", hint: "podcast apps" },
+  { id: "off", target: null, label: "As it sounds", hint: "no change, only a limiter against clipping" },
+];
+export const TRUE_PEAK = -1;                 // dBTP ceiling of a loudness-matched file
+const TP_CEILING = 10 ** ((TRUE_PEAK - 0.2) / 20);   // what the true-peak limiter aims under (0.2 dB to spare)
+const PLAIN_CEILING = 10 ** (-1 / 20);        // with loudness off: only keep it from clipping
 
 /**
- * The edit's sound exactly like playback: equal-power crossfade at every join, mic mutes and mic volumes applied,
- * then the limiter. Read in blocks of about a second so a long episode never has to fit in memory.
- * which: "mix" or a mic id. -> {sr, frames (total samples), chunks(): async iterator of Float32Array (mono)}
+ * The edit's sound exactly like playback: equal-power crossfade at every join, mic mutes and mic volumes applied
+ * (and voice cleanup when it's on), then the loudness gain and a look-ahead limiter. Read in blocks of about a second
+ * so a long episode never has to fit in memory.
+ * which: "mix" or a mic id. loudness: a LOUDNESS id ("-14", "-16", "off"); channels: how many (identical) channels the
+ * file will have (a mono file is made 3 dB lower than a stereo one, so both sound the same).
+ * -> {sr, frames (total samples), prepare(onProgress) (measures the loudness first, when there's a target),
+ *     chunks(): async iterator of Float32Array (mono), report(): what it measured and did}
  */
-export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRate = 0 } = {}) {
+export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRate = 0, loudness = "off", channels = 2 } = {}) {
   const mics = A.mics.filter((m) => m.src && (which === "mix" || m.id === which));
   if (!mics.length) throw new Error("no audio");
   const sr = sampleRate || mics[0].src.sr;
@@ -335,13 +338,15 @@ export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRa
   let frames = 0;
   for (const [pa, pb] of segs) frames += Math.round(pb * sr) - Math.round(pa * sr);
   const B = Math.max(1024, Math.round(block * sr));
+  // (with voice cleanup on, each mic's rumble filter runs here and its gain curve below, the same as playback)
+  const raw = (m, x0, x1) => (m.curve ? readFiltered((p, q) => m.src.readRaw(p, q), x0, x1, m.src.sr) : m.src.readRaw(x0, x1));
   const read = async (m, s0, s1) => {
     const off = (m.offset || 0) * sr;
-    if (m.src.sr === sr) return m.src.readRaw(Math.round(s0 - off), Math.round(s1 - off));
+    if (m.src.sr === sr) return raw(m, Math.round(s0 - off), Math.round(s1 - off));
     const r = m.src.sr / sr, q0 = Math.floor((s0 - off) * r) - 1;
-    return interp(await m.src.readRaw(q0, Math.ceil((s1 - off) * r) + 2), (s0 - off) * r - q0, r, s1 - s0);
+    return interp(await raw(m, q0, Math.ceil((s1 - off) * r) + 2), (s0 - off) * r - q0, r, s1 - s0);
   };
-  async function* chunks() {
+  async function* mixed() {
     let carry = null;
     for (let k = 0; k < segs.length; k++) {
       const [pa, pb] = segs[k];
@@ -359,6 +364,7 @@ export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRa
         for (let j = 0; j < mics.length; j++) {
           const pcm = await read(mics[j], a + p0, a + p1);
           applyMutes(pcm, A.edit.mutes, mics[j].id, (a + p0) / sr, sr);
+          if (mics[j].curve) applyCurve(pcm, mics[j].curve, (a + p0) / sr, sr);
           const g = gains[j];
           for (let i = 0; i < buf.length; i++) buf[i] += (pcm[i] || 0) * g;
         }
@@ -371,12 +377,53 @@ export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRa
         }
         if (nextCarry && p1 > emitEnd) nextCarry.set(buf.subarray(Math.max(0, emitEnd - p0)), Math.max(0, p0 - emitEnd));
         const out = buf.subarray(0, Math.max(0, Math.min(buf.length, emitEnd - p0)));
-        if (out.length) yield limit(out);
+        if (out.length) yield out;
       }
       carry = nextCarry;
     }
   }
-  return { sr, frames, chunks };
+  // loudness: measured once over the whole mix (prepare), then one gain for all of it and the limiter for the peaks
+  const L = LOUDNESS.find((x) => x.id === String(loudness)) || LOUDNESS[LOUDNESS.length - 1];
+  const target = L.target == null ? null : L.target - (channels === 1 ? 3 : 0);
+  const rep = { loudness: L.id, target, channels, measured: null, gainDb: 0, lufs: null, truePeak: null, lra: null, limited: 0 };
+  let gain = 1;
+  async function prepare(onProgress) {
+    if (target == null) return rep;
+    const m = new LoudnessMeter(sr, { channels });
+    let done = 0;
+    for await (const x of mixed()) {
+      m.push(x);
+      done += x.length;
+      onProgress?.(Math.min(1, done / Math.max(1, frames)));
+    }
+    const I = m.integrated();
+    rep.measured = Number.isFinite(I) ? Math.round(I * 10) / 10 : null;
+    // (a mix with no sound at all stays as it is; a very quiet one is raised at most 30 dB)
+    rep.gainDb = Number.isFinite(I) ? Math.max(-30, Math.min(30, target - I)) : 0;
+    gain = 10 ** (rep.gainDb / 20);
+    return rep;
+  }
+  async function* chunks() {
+    const lim = target == null ? new Limiter(sr, { ceiling: PLAIN_CEILING, lookaheadMs: 5, releaseMs: 60 })
+      : new Limiter(sr, { ceiling: TP_CEILING, lookaheadMs: 5, releaseMs: 60, truePeak: true });
+    const meter = new LoudnessMeter(sr, { channels }), tp = new TruePeak();
+    let skip = lim.latency;
+    const out = (y) => { meter.push(y); tp.push(y); return y; };
+    for await (const x of mixed()) {
+      if (gain !== 1) for (let i = 0; i < x.length; i++) x[i] *= gain;
+      let y = lim.process(x);
+      if (skip) { const k = Math.min(skip, y.length); y = y.subarray(k); skip -= k; }
+      if (y.length) yield out(y);
+    }
+    const tail = lim.flush();
+    if (tail.length) yield out(tail.subarray(0, Math.max(0, tail.length - skip)));
+    const I = meter.integrated();
+    rep.lufs = Number.isFinite(I) ? Math.round(I * 10) / 10 : null;
+    rep.truePeak = Number.isFinite(tp.db) ? Math.round(tp.db * 10) / 10 : null;
+    rep.lra = Math.round(meter.range() * 10) / 10;
+    rep.limited = Math.round((lim.reduced / Math.max(1, frames)) * 1000) / 10;      // % of the time the limiter worked
+  }
+  return { sr, frames, chunks, prepare, report: () => rep };
 }
 
 /**
@@ -384,8 +431,9 @@ export function editedAudio(A, { which = "mix", isCancelled, block = 1, sampleRa
  * writable (a file being written): the sound goes straight into it, block by block, and the header (which needs the
  * final length) is written last, so even a three-hour episode never has to fit in memory -> {bytes}. Without: -> Blob
  */
-export async function renderEditedWav(A, { which = "mix", onProgress, isCancelled, writable = null } = {}) {
-  const au = editedAudio(A, { which, isCancelled });
+export async function renderEditedWav(A, { which = "mix", onProgress, onMeasure, isCancelled, writable = null, loudness = "off" } = {}) {
+  const au = editedAudio(A, { which, isCancelled, loudness, channels: 1 });
+  await au.prepare(onMeasure);
   const parts = [];
   let total = 0, n = 0;
   if (writable) await writable.write(new Uint8Array(44));           // room for the header
@@ -400,7 +448,7 @@ export async function renderEditedWav(A, { which = "mix", onProgress, isCancelle
   if (writable) {
     await writable.write({ type: "write", position: 0, data: wavHeader(total, au.sr) });
     await writable.close();
-    return { bytes: 44 + total * 2 };
+    return { bytes: 44 + total * 2, sound: au.report() };
   }
-  return new Blob([wavHeader(total, au.sr), ...parts], { type: "audio/wav" });
+  return { blob: new Blob([wavHeader(total, au.sr), ...parts], { type: "audio/wav" }), sound: au.report() };
 }

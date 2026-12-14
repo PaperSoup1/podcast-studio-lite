@@ -1,6 +1,8 @@
 // Media files -> audio sources you can read sample-accurately without loading whole files into memory.
-//   WAV   : read straight from the file (random access, any length)
+//   WAV, AIFF, CAF (plain samples): read straight from the file (random access, any length)
 //   MP4/MOV/M4A (AAC): demuxed here, decoded on demand with WebCodecs (or the browser's AAC decoder via ADTS)
+//   MP3   : every frame found once, then decoded a few seconds at a time by the browser
+//   FLAC  : frames found by their sample number when needed, decoded a few seconds at a time
 //   other : decoded once by the browser (fine for normal-length audio files)
 // Plus waveform peaks (several zoom levels) and a 10 ms loudness envelope per track.
 
@@ -83,9 +85,24 @@ class Source {
   readRaw(s0, s1) { return this._fetch(s0, s1); }
 }
 
-// ---------------------------------------------------------------- WAV
+// ---------------------------------------------------------------- WAV (and AIFF / CAF below)
 
-async function u8(file, a, b) { return new Uint8Array(await file.slice(a, b).arrayBuffer()); }
+async function u8(file, a, b) {
+  try { return new Uint8Array(await file.slice(a, b).arrayBuffer()); }
+  catch (e) { throw readError(file, e); }
+}
+
+/**
+ * A file that can't be read any more (its drive unplugged, the file moved, deleted or changed since it was opened):
+ * browsers say NotFoundError (Safari), NotReadableError (the standard one) or SecurityError. Said in plain words, and
+ * marked (fileGone) so nothing takes it for damage in the file: plugged back in, the same File reads again.
+ */
+function readError(file, e) {
+  if (!["NotFoundError", "NotReadableError", "SecurityError"].includes(e?.name)) return e;
+  const x = new Error(`Can't read “${file.name}” any more: is the drive or folder it's on still connected? Plug it back in and try again.`);
+  x.fileGone = true; x.cause = e;
+  return x;
+}
 
 export async function parseWavHeader(file) {
   let headLen = Math.min(file.size, 1 << 16);
@@ -114,37 +131,129 @@ export async function parseWavHeader(file) {
     off += 8 + size + (size & 1);
   }
   if (!fmt || dataOff < 0) return null;
-  if (![1, 3].includes(fmt.format) || ![8, 16, 24, 32].includes(fmt.bits) || (fmt.format === 3 && fmt.bits !== 32)) {
+  const ok = (fmt.format === 1 && [8, 16, 24, 32].includes(fmt.bits)) || (fmt.format === 3 && (fmt.bits === 32 || fmt.bits === 64));
+  if (!ok) {
     return { unsupported: `WAV format ${fmt.format}/${fmt.bits}-bit` };
   }
-  return { ...fmt, dataOff, frames: Math.floor(dataSize / fmt.align) };
+  return { ...fmt, kind: "wav", dataOff, frames: Math.floor(dataSize / fmt.align) };
 }
 
+// ---------------------------------------------------------------- AIFF / AIFF-C / CAF: plain samples as well (Mac apps' uncompressed files)
+
+const be32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+const tag4 = (b, o) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+
+/** an 80-bit extended float (how AIFF writes its sample rate) */
+function ext80(b, o) {
+  const e = ((b[o] & 0x7f) << 8) | b[o + 1];
+  let m = 0;
+  for (let i = 0; i < 8; i++) m = m * 256 + b[o + 2 + i];
+  return e || m ? (b[o] & 0x80 ? -1 : 1) * m * 2 ** (e - 16383 - 63) : 0;
+}
+
+export async function parseAiffHeader(file) {
+  const h0 = await u8(file, 0, Math.min(file.size, 12));
+  if (h0.length < 12 || tag4(h0, 0) !== "FORM" || !["AIFF", "AIFC"].includes(tag4(h0, 8))) return null;
+  const aifc = tag4(h0, 8) === "AIFC";
+  let off = 12, comm = null, dataOff = -1, dataSize = 0;
+  for (let n = 0; off + 8 <= file.size && n < 10000 && (!comm || dataOff < 0); n++) {
+    const c = await u8(file, off, Math.min(file.size, off + 8 + 64));
+    const id = tag4(c, 0), size = be32(c, 4);
+    if (id === "COMM" && c.length >= 26) {
+      comm = { ch: (c[8] << 8) | c[9], frames: be32(c, 10), bits: (c[14] << 8) | c[15], sr: Math.round(ext80(c, 16)), comp: aifc && c.length >= 30 ? tag4(c, 26) : "NONE" };
+    }
+    if (id === "SSND" && c.length >= 16) {
+      dataOff = off + 16 + be32(c, 8);
+      if (size < 8 || off + 8 + size > file.size) { dataSize = file.size - dataOff; break; }      // written without its size
+      dataSize = size - 8 - be32(c, 8);
+    }
+    off += 8 + size + (size & 1);
+  }
+  if (!comm || dataOff < 0 || !comm.ch || !comm.sr) return null;
+  let format = 1, be = true, s8 = true, bits = Math.ceil(comm.bits / 8) * 8;     // 12- or 20-bit samples sit left-aligned in 2 or 3 bytes
+  const k = comm.comp;
+  if (k === "sowt") be = false;
+  else if (k === "fl32" || k === "FL32") { format = 3; bits = 32; }
+  else if (k === "fl64" || k === "FL64") { format = 3; bits = 64; }
+  else if (k === "in24") bits = 24;
+  else if (k === "in32") bits = 32;
+  else if (k === "raw ") { s8 = false; bits = 8; }
+  else if (k !== "NONE" && k !== "twos") return { unsupported: `AIFF-C ${k.trim()}` };
+  if (![8, 16, 24, 32, 64].includes(bits) || (bits === 64 && format !== 3)) return { unsupported: `AIFF ${comm.bits}-bit` };
+  const align = comm.ch * (bits / 8), fit = Math.floor(Math.max(0, dataSize) / align);
+  return { kind: "aiff", format, ch: comm.ch, sr: comm.sr, align, bits, be, s8, dataOff, frames: comm.frames ? Math.min(comm.frames, fit) : fit };
+}
+
+export async function parseCafHeader(file) {
+  const h0 = await u8(file, 0, Math.min(file.size, 8));
+  if (h0.length < 8 || tag4(h0, 0) !== "caff") return null;
+  let off = 8, desc = null, dataOff = -1, dataSize = 0;
+  for (let n = 0; off + 12 <= file.size && n < 10000 && (!desc || dataOff < 0); n++) {
+    const c = await u8(file, off, Math.min(file.size, off + 12 + 32));
+    const id = tag4(c, 0), hi = be32(c, 4), lo = be32(c, 8);
+    const size = hi >= 0x80000000 ? -1 : hi * 2 ** 32 + lo;                          // -1: the data runs to the end
+    if (id === "desc" && c.length >= 44) {
+      const dv = new DataView(c.buffer, c.byteOffset, c.byteLength);
+      desc = { sr: dv.getFloat64(12), fmt: tag4(c, 20), flags: be32(c, 24), bpp: be32(c, 28), fpp: be32(c, 32), ch: be32(c, 36), bits: be32(c, 40) };
+    }
+    if (id === "data") {
+      dataOff = off + 12 + 4;                                                         // after the edit count
+      if (size < 0 || off + 12 + size > file.size) { dataSize = file.size - dataOff; break; }
+      dataSize = size - 4;
+    }
+    if (size < 0) break;
+    off += 12 + size;
+  }
+  if (!desc || dataOff < 0 || !desc.ch || !desc.sr) return null;
+  if (desc.fmt !== "lpcm") return { unsupported: `CAF ${desc.fmt.trim()}` };
+  const float = !!(desc.flags & 1), bytes = desc.bpp / desc.ch;
+  if (desc.fpp !== 1 || desc.bits !== bytes * 8 || ![8, 16, 24, 32, 64].includes(desc.bits) || (float && desc.bits < 32) || (!float && desc.bits === 64)) {
+    return { unsupported: `CAF ${desc.bits}-bit${float ? " float" : ""}` };
+  }
+  return { kind: "caf", format: float ? 3 : 1, ch: desc.ch, sr: Math.round(desc.sr), align: desc.bpp, bits: desc.bits, be: !(desc.flags & 2), s8: true, dataOff, frames: Math.floor(Math.max(0, dataSize) / desc.bpp) };
+}
+
+/** a WAV, AIFF or CAF file's layout (by what's in it, not its name): null if it's none of them */
+export async function parsePcmHeader(file) {
+  const t = tag4(await u8(file, 0, Math.min(file.size, 4)), 0);
+  if (t === "RIFF" || t === "RF64" || t === "BW64") return parseWavHeader(file);
+  if (t === "FORM") return parseAiffHeader(file);
+  if (t === "caff") return parseCafHeader(file);
+  return null;
+}
+
+/** interleaved samples -> mono: little-endian (WAV) or big-endian (AIFF, most CAF); 8-bit is unsigned in WAV, signed in AIFF and CAF */
 function convertPCM(bytes, h, frames) {
   const out = new Float32Array(frames);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const { ch, bits, format, align } = h, bps = bits / 8, inv = 1 / ch;
+  const { ch, bits, format, align } = h, bps = bits / 8, inv = 1 / ch, le = !h.be;
   for (let i = 0; i < frames; i++) {
     let s = 0;
     const base = i * align;
     for (let c = 0; c < ch; c++) {
       const o = base + c * bps;
-      if (bits === 16) s += dv.getInt16(o, true) / 32768;
-      else if (bits === 24) { let v = bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16); if (v & 0x800000) v |= ~0xffffff; s += v / 8388608; }
-      else if (bits === 32) s += format === 3 ? dv.getFloat32(o, true) : dv.getInt32(o, true) / 2147483648;
-      else s += (bytes[o] - 128) / 128;
+      if (bits === 16) s += dv.getInt16(o, le) / 32768;
+      else if (bits === 24) {
+        let v = le ? bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) : (bytes[o] << 16) | (bytes[o + 1] << 8) | bytes[o + 2];
+        if (v & 0x800000) v |= ~0xffffff;
+        s += v / 8388608;
+      }
+      else if (bits === 32) s += format === 3 ? dv.getFloat32(o, le) : dv.getInt32(o, le) / 2147483648;
+      else if (bits === 64) s += dv.getFloat64(o, le);
+      else s += h.s8 ? dv.getInt8(o) / 128 : (bytes[o] - 128) / 128;
     }
     out[i] = s * inv;
   }
   return out;
 }
 
+/** WAV, AIFF or CAF with plain samples: read straight from the file (random access, any length) */
 export class WavSource extends Source {
   static async open(file) {
-    const h = await parseWavHeader(file);
-    if (!h || h.unsupported) return null;
+    const h = await parsePcmHeader(file);
+    if (!h || h.unsupported || !h.frames) return null;
     const s = new WavSource();
-    s.kind = "wav"; s.file = file; s.h = h; s.channels = h.ch;
+    s.kind = h.kind; s.file = file; s.h = h; s.channels = h.ch;
     s.init(h.sr, h.frames, async (s0, s1) => {
       const out = new Float32Array(Math.max(0, s1 - s0));
       const a = Math.max(0, s0), b = Math.min(h.frames, s1);
@@ -483,7 +592,514 @@ export function resampleLinear(x, from, to) {
   return out;
 }
 
-/** anything else the browser can decode (mp3, flac, ogg, ...): decoded once, kept as 16-bit mono */
+// ---------------------------------------------------------------- MP3: every frame found once, then decoded a few seconds at a time
+// (decoding a whole MP3 at once takes about 50 times its size in memory: over 3 GB for an hour)
+
+const MP3_RATES = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };   // MPEG-1, -2, -2.5
+const MP3_KBPS1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MP3_KBPS2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MP3_DECODER_DELAY = 529;          // samples every MP3 decoder's filter bank adds in front
+
+/** an MPEG layer III frame header at b[o] -> {ver, v1, sr, spf, size, mono} (null if there isn't one) */
+export function mp3Header(b, o) {
+  if (o < 0 || o + 4 > b.length || b[o] !== 0xff || (b[o + 1] & 0xe0) !== 0xe0) return null;
+  const ver = (b[o + 1] >> 3) & 3;
+  if (ver === 1 || ((b[o + 1] >> 1) & 3) !== 1) return null;            // reserved version, or not layer III
+  const bi = b[o + 2] >> 4, si = (b[o + 2] >> 2) & 3;
+  if (bi === 0 || bi === 15 || si === 3) return null;                    // free-format or bad bit rate, reserved sample rate
+  const v1 = ver === 3, sr = MP3_RATES[ver][si], spf = v1 ? 1152 : 576;
+  const size = Math.floor(((spf / 8) * (v1 ? MP3_KBPS1 : MP3_KBPS2)[bi] * 1000) / sr) + ((b[o + 2] >> 1) & 1);
+  return { ver, v1, sr, spf, size, mono: b[o + 3] >> 6 === 3 };
+}
+
+/** three frames of the same kind in a row from b[o], or frames right up to the end of the file (`left` bytes from o) */
+function mp3Run(b, o, left) {
+  const h = mp3Header(b, o);
+  if (!h) return null;
+  let p = o;
+  for (let i = 0; i < 3; i++) {
+    const g = mp3Header(b, p);
+    if (!g || g.ver !== h.ver || g.sr !== h.sr) return null;
+    p += g.size;
+    if (p - o === left) return h;
+    if (p - o > left) return null;
+  }
+  return h;
+}
+
+/** the header frame many encoders put first (Xing / Info / VBRI): no sound in it, maybe the encoder's delay and padding */
+function mp3InfoFrame(b, o, h) {
+  const tag = (p) => (p + 4 <= b.length ? String.fromCharCode(b[p], b[p + 1], b[p + 2], b[p + 3]) : "");
+  const be32 = (p) => ((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) >>> 0;
+  const side = h.v1 ? (h.mono ? 17 : 32) : h.mono ? 9 : 17;
+  for (const x of [o + 4 + side, o + 6 + side]) {
+    if (tag(x) !== "Xing" && tag(x) !== "Info") continue;
+    const flags = be32(x + 4);
+    let p = x + 8, frames = 0;
+    if (flags & 1) { frames = be32(p); p += 4; }
+    if (flags & 2) p += 4;
+    if (flags & 4) p += 100;
+    if (flags & 8) p += 4;
+    // the LAME tag (also written by ffmpeg): encoder delay and end padding, 12 bits each
+    if (p + 24 <= b.length && ["LAME", "Lavf", "Lavc"].includes(tag(p))) {
+      const v = (b[p + 21] << 16) | (b[p + 22] << 8) | b[p + 23];
+      return { frames, delay: v >> 12, pad: v & 4095 };
+    }
+    return { frames };
+  }
+  if (tag(o + 36) === "VBRI") return { frames: be32(o + 50) };
+  return null;
+}
+
+/**
+ * Where every frame of an MP3 file is -> {sr, spf, v1, mono, count, offs, sizes, delay, n, gapless, junk};
+ * null when it isn't a plain MP3 (then the browser decodes it whole, as before).
+ * Sample 0 is the first sample the encoder was given when it wrote its delay down (a "LAME tag"), else the first
+ * sample the decoder puts out; n is the length without the encoder's padding.
+ */
+export async function indexMp3(file, onProgress) {
+  const CH = 4 << 20, W = 4400;                       // read 4 MB at a time; 3 frames are at most 4323 bytes
+  let base = 0, buf = new Uint8Array(0);
+  const at = async (p) => {                           // buf holds [p, p + W) (or up to the end of the file)
+    if (p < base || (p + W > base + buf.length && base + buf.length < file.size)) {
+      base = p; buf = await u8(file, p, Math.min(file.size, p + CH));
+      onProgress?.(Math.min(1, p / file.size));
+    }
+    return p - base;
+  };
+  /** the first place in [p, end) where frames start (three in a row), or -1 */
+  const sync = async (p, end) => {
+    end = Math.min(end, file.size - 4);
+    while (p <= end) {
+      await at(p);
+      const top = Math.min(end, base + buf.length >= file.size ? file.size : base + buf.length - W);
+      for (; p <= top; p++) {
+        const o = p - base;
+        if (buf[o] === 0xff && (buf[o + 1] & 0xe0) === 0xe0 && mp3Run(buf, o, file.size - p)) return p;
+      }
+    }
+    return -1;
+  };
+  // ID3v2 tags in front (size is "syncsafe": 7 bits a byte)
+  let pos = 0;
+  for (let i = 0; i < 8; i++) {
+    const o = await at(pos);
+    if (buf.length - o < 10 || buf[o] !== 0x49 || buf[o + 1] !== 0x44 || buf[o + 2] !== 0x33) break;
+    pos += 10 + (((buf[o + 6] & 0x7f) << 21) | ((buf[o + 7] & 0x7f) << 14) | ((buf[o + 8] & 0x7f) << 7) | (buf[o + 9] & 0x7f)) + (buf[o + 5] & 0x10 ? 10 : 0);
+  }
+  pos = await sync(pos, pos + 65536);
+  if (pos < 0) return null;
+  const first = mp3Header(buf, pos - base);
+  const info = mp3InfoFrame(buf, pos - base, first);
+  if (info) pos += first.size;
+  let count = 0, junk = 0;
+  let offs = new Float64Array(Math.min(1 << 22, Math.ceil(file.size / Math.max(24, first.size)) + 16)), sizes = new Uint16Array(offs.length);
+  while (pos + 4 <= file.size) {
+    const o = await at(pos), h = mp3Header(buf, o);
+    if (h && h.ver === first.ver && h.sr === first.sr && pos + h.size <= file.size) {
+      if (count === offs.length) {
+        const a = new Float64Array(count * 2), z = new Uint16Array(count * 2);
+        a.set(offs); z.set(sizes); offs = a; sizes = z;
+      }
+      offs[count] = pos; sizes[count] = h.size; count++;
+      pos += h.size;
+      continue;
+    }
+    // no frame here: damage, or a tag at the end. Frames again further on?
+    const next = await sync(pos + 1, file.size);
+    if (next < 0) break;
+    const g = mp3Header(buf, next - base);
+    if (g.ver !== first.ver || g.sr !== first.sr) return null;          // another kind of MP3 joined on: decode it whole
+    junk += next - pos;
+    pos = next;
+  }
+  onProgress?.(1);
+  if (count < 2) return null;
+  const spf = first.spf, all = count * spf;
+  const gapless = info?.delay != null;
+  const delay = gapless ? info.delay + MP3_DECODER_DELAY : 0;
+  // the end padding only counts when the file still has the frames its tag says (it wasn't cut or added to)
+  const pad = gapless && info.frames === count ? Math.max(0, info.pad - MP3_DECODER_DELAY) : 0;
+  const n = Math.max(0, all - delay - pad);
+  return { sr: first.sr, spf, v1: first.v1, mono: first.mono, count, offs: offs.subarray(0, count), sizes: sizes.subarray(0, count), delay, n, gapless, junk };
+}
+
+/**
+ * The frames to decode for samples [s0, s1): from `a` to `b`. The ones before `k0` only warm the decoder up: the two
+ * frames before k0 must decode fully (the filter bank carries over from them), and their data can start up to 511
+ * bytes back (MPEG-2: 255) in the frames before (the "bit reservoir"); and at least ~2400 samples of warm-up. One
+ * frame more than needed at the end, so whatever a decoder does at the very end of a piece stays outside it.
+ */
+export function mp3Plan(ix, s0, s1) {
+  const { spf, delay, count, sizes } = ix;
+  const k0 = Math.min(count - 1, Math.max(0, Math.floor((s0 + delay) / spf)));
+  const b = Math.min(count - 1, Math.max(k0, Math.ceil((s1 + delay) / spf) - 1) + 1);
+  const reservoir = ix.v1 ? 511 : 255, overhead = ix.v1 ? 38 : 23;   // header + CRC + side info, at most
+  let a = k0 - 2, bytes = 0;
+  while (a > 0 && bytes < reservoir) { a--; bytes += Math.max(0, sizes[a] - overhead); }
+  a = Math.min(a - 1, k0 - Math.ceil(2400 / spf));
+  return { a: Math.max(0, a), k0, b };
+}
+
+const _decCtx = new Map();
+function decodeCtx(sr) {
+  let c = _decCtx.get(sr);                                                   // decodes at the file's own rate
+  if (!c || c.constructor !== OfflineAudioContext) _decCtx.set(sr, (c = new OfflineAudioContext(1, 1, sr)));
+  return c;
+}
+
+/**
+ * Where `ref` (the browser's own reading) and `mine` agree: the shift L with ref[i] == mine[i + L], looked for within
+ * +-maxLag on the first stretch with clear sound in it. 0 if there's no such stretch (nothing to go by), null if no
+ * shift makes them agree.
+ */
+export function mp3Lag(ref, mine, maxLag = 2400, W = 4096) {
+  const end = Math.min(ref.length, mine.length) - maxLag - W;
+  for (let p = maxLag; p <= end; p += W) {
+    let peak = 0;
+    for (let k = p; k < p + W; k++) peak = Math.max(peak, Math.abs(ref[k]));
+    if (peak < 0.02) continue;
+    const ok = peak * 0.01;                                              // the right shift matches to ~1e-7
+    let best = null, bestErr = Infinity;
+    for (let L = -maxLag; L <= maxLag; L++) {
+      let err = 0, k = 0;
+      for (; k < W; k++) { err = Math.max(err, Math.abs(ref[p + k] - mine[p + k + L])); if (err > bestErr) break; }
+      if (k === W && (err < bestErr || Math.abs(L) < Math.abs(best))) { bestErr = err; best = L; }
+    }
+    return bestErr <= ok ? best : null;
+  }
+  return 0;
+}
+
+export class Mp3Source extends Source {
+  static async open(file, onProgress) {
+    const ix = await indexMp3(file, onProgress);
+    if (!ix || !ix.n) return null;
+    try { decodeCtx(ix.sr); } catch { return null; }
+    const s = new Mp3Source();
+    s.kind = "mp3"; s.mode = "chunks"; s.file = file; s.ix = ix; s.channels = ix.mono ? 1 : 2;
+    s.queue = Promise.resolve();
+    const fetch = (s0, s1) => { const p = s.queue.then(() => s._decode(s0, s1)); s.queue = p.catch(() => {}); return p; };
+    s.init(ix.sr, ix.n, fetch);
+    if (!(await s._check())) return null;
+    s.init(ix.sr, ix.n, fetch);                                            // the check may have moved sample 0
+    return s;
+  }
+
+  async _pcm(bytes) { return mixDown(await decodeCtx(this.ix.sr).decodeAudioData(bytes.buffer)); }
+
+  /** decoded samples [s0, s1) */
+  async _decode(s0, s1, strict = false) {
+    const out = new Float32Array(Math.max(0, s1 - s0));
+    const ix = this.ix, lo = Math.max(0, s0), hi = Math.min(ix.n, s1);
+    if (hi <= lo) return out;
+    const { a, b } = mp3Plan(ix, lo, hi);
+    const bytes = await this._bytes(a, b);                           // (a file that can't be read: that error goes up)
+    let pcm;
+    try { pcm = await this._pcm(bytes); }
+    catch (e) {
+      if (strict) throw e;
+      console.warn(`Couldn't decode ${this.file.name} at ${(lo / ix.sr).toFixed(1)} s`, e);
+      return out;
+    }
+    // a decoder puts out every frame's samples, but browsers differ in what they leave off at the start: line up the END
+    const need = (b + 1) * ix.spf - (lo + ix.delay);
+    if (strict && pcm.length < need) throw new Error(`a piece came out short (${pcm.length} of ${need} samples)`);
+    const start = (b + 1) * ix.spf - pcm.length - ix.delay;            // the sample pcm[0] is
+    const p = Math.max(start, s0), q = Math.min(start + pcm.length, s1, ix.n);
+    if (q > p) out.set(pcm.subarray(p - start, q - start), p - s0);
+    return out;
+  }
+
+  /** frames a..b as one piece of an MP3 stream (skipping anything between them that isn't a frame) */
+  async _bytes(a, b) {
+    const { offs, sizes } = this.ix, from = offs[a];
+    const raw = await u8(this.file, from, offs[b] + sizes[b]);
+    let whole = true;
+    for (let k = a; k < b && whole; k++) whole = offs[k + 1] === offs[k] + sizes[k];
+    if (whole) return raw;
+    let total = 0;
+    for (let k = a; k <= b; k++) total += sizes[k];
+    const out = new Uint8Array(total);
+    for (let k = a, o = 0; k <= b; k++) { out.set(raw.subarray(offs[k] - from, offs[k] - from + sizes[k]), o); o += sizes[k]; }
+    return out;
+  }
+
+  /**
+   * Before using pieces: (1) the start of the file, decoded the way this browser decodes a whole file (tags and the
+   * encoder's Info frame in), sets which sample is sample 0 (browsers differ in taking the encoder's delay off), so
+   * nothing moves compared with decoding it whole; (2) two overlapping pieces in the middle, decoded apart, must
+   * agree sample for sample. If either fails, the file is decoded whole instead (as before).
+   */
+  async _check() {
+    const ix = this.ix, { sr, spf, count, offs, sizes } = ix;
+    try {
+      const m = Math.min(count - 1, Math.ceil((sr * 20 + ix.delay) / spf));
+      const head = await this._pcm(await u8(this.file, 0, offs[m] + sizes[m]));
+      const len = Math.min(head.length, Math.round(sr * 18));
+      if (len > 2 * 2400 + 4096) {
+        const lag = mp3Lag(head.subarray(0, len), await this._decode(0, len + 2400, true));
+        if (lag === null) { console.warn(`MP3 pieces of ${this.file.name} don't match the browser's own reading: decoding it whole`); return false; }
+        if (lag) { ix.delay += lag; ix.n = Math.max(1, ix.n - lag); }
+      }
+      const len2 = Math.round(sr * 2.5), sec = Math.round(sr);
+      for (const f of [0.5, 0.2, 0.8]) {
+        const t = Math.max(0, Math.min(ix.n - len2 - sec, Math.round(ix.n * f)));
+        const ov = Math.min(len2, ix.n - t) - sec;
+        if (ov < 4096) return true;                                        // too short to tell: one piece is all there is
+        const A = await this._decode(t, t + len2, true), B = await this._decode(t + sec, t + sec + len2, true);
+        let diff = 0, peak = 0;
+        for (let i = 0; i < ov; i++) { diff = Math.max(diff, Math.abs(A[i + sec] - B[i])); peak = Math.max(peak, Math.abs(B[i])); }
+        if (peak < 0.02) continue;                                         // quiet here: look elsewhere
+        if (diff > peak * 0.01) { console.warn(`MP3 pieces of ${this.file.name} don't line up in this browser (off by up to ${diff.toFixed(4)}): decoding it whole`); return false; }
+        return true;
+      }
+      return true;                                                         // quiet everywhere we looked
+    } catch (e) {
+      console.warn(`MP3 pieces of ${this.file.name} can't be decoded in this browser (${e.message || e}): decoding it whole`);
+      return false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- FLAC: frames found by their sample number when needed, decoded a few seconds at a time
+
+const FLAC_CRC8 = (() => {
+  const t = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff; t[i] = c; }
+  return t;
+})();
+const FLAC_RATES = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000];
+const FLAC_BITS = [0, 8, 12, 0, 16, 20, 24, 32];
+
+/** "fLaC", STREAMINFO and SEEKTABLE -> {sr, ch, bps, total, minBlock, maxBlock, maxFrame, first, info, seek} or null */
+export async function parseFlacHeader(file) {
+  let base = 0, b = await u8(file, 0, Math.min(file.size, 1 << 16));
+  const at = async (o, n) => {                                      // b holds [o, o + n) (or up to the end of the file)
+    if (o < base || (o + n > base + b.length && base + b.length < file.size)) { base = o; b = await u8(file, o, Math.min(file.size, o + Math.max(n, 1 << 16))); }
+    return o - base;
+  };
+  let o = 0;
+  if (b.length >= 10 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) o = 10 + (((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f));
+  let k = await at(o, 4);
+  if (b.length - k < 4 || tag4(b, k) !== "fLaC") return null;
+  o += 4;
+  let info = null, infoAt = -1;
+  const seek = [];
+  for (let n = 0; ; n++) {
+    k = await at(o, 4);
+    if (n > 1000 || b.length - k < 4) return null;
+    const last = b[k] & 0x80, type = b[k] & 0x7f, len = (b[k + 1] << 16) | (b[k + 2] << 8) | b[k + 3];
+    if (type === 0 && len >= 34) { k = await at(o + 4, 34); info = b.slice(k, k + 34); infoAt = o + 4; }
+    if (type === 3) {
+      k = await at(o + 4, len);
+      for (let p = k; p + 18 <= k + len && p + 18 <= b.length; p += 18) {
+        const hi = be32(b, p), lo = be32(b, p + 4);
+        if (hi === 0xffffffff && lo === 0xffffffff) continue;                       // a placeholder
+        seek.push({ s: hi * 2 ** 32 + lo, o: be32(b, p + 8) * 2 ** 32 + be32(b, p + 12) });
+      }
+    }
+    o += 4 + len;
+    if (last) break;
+  }
+  if (!info || info.length < 34) return null;
+  const sr = (info[10] << 12) | (info[11] << 4) | (info[12] >> 4);
+  const ch = ((info[12] >> 1) & 7) + 1, bps = (((info[12] & 1) << 4) | (info[13] >> 4)) + 1;
+  const total = (info[13] & 0x0f) * 2 ** 32 + be32(info, 14);
+  const minBlock = (info[0] << 8) | info[1], maxBlock = (info[2] << 8) | info[3], maxFrame = (info[7] << 16) | (info[8] << 8) | info[9];
+  if (!sr || !maxBlock || o >= file.size) return null;
+  const pts = seek.map((p) => ({ s: p.s, o: p.o + o })).filter((p) => p.s < total && p.o < file.size);
+  return { sr, ch, bps, total, minBlock, maxBlock, maxFrame, first: o, info, infoAt, seek: pts };
+}
+
+/** a frame header at b[o] that fits this stream (checksum right) -> {s (its first sample), n (its samples), len} or null */
+export function flacFrameHeader(b, o, hd) {
+  if (o < 0 || o + 6 > b.length || b[o] !== 0xff || (b[o + 1] & 0xfe) !== 0xf8) return null;
+  const variable = b[o + 1] & 1, bsc = b[o + 2] >> 4, rc = b[o + 2] & 0x0f, cha = b[o + 3] >> 4, ssc = (b[o + 3] >> 1) & 7;
+  if (bsc === 0 || rc === 15 || cha > 10 || b[o + 3] & 1 || ssc === 3) return null;
+  if ((cha < 8 ? cha + 1 : 2) !== hd.ch || (ssc && FLAC_BITS[ssc] !== hd.bps) || (rc && rc < 12 && FLAC_RATES[rc] !== hd.sr)) return null;
+  let p = o + 4, v = b[p++], extra = 0;                             // the frame (or sample) number, coded like UTF-8
+  if (v & 0x80) {
+    if ((v & 0xe0) === 0xc0) { extra = 1; v &= 0x1f; }
+    else if ((v & 0xf0) === 0xe0) { extra = 2; v &= 0x0f; }
+    else if ((v & 0xf8) === 0xf0) { extra = 3; v &= 0x07; }
+    else if ((v & 0xfc) === 0xf8) { extra = 4; v &= 0x03; }
+    else if ((v & 0xfe) === 0xfc) { extra = 5; v &= 0x01; }
+    else if (v === 0xfe) { extra = 6; v = 0; }
+    else return null;
+  }
+  const more = extra + (bsc === 6 ? 1 : bsc === 7 ? 2 : 0) + (rc === 12 ? 1 : rc === 13 || rc === 14 ? 2 : 0);
+  if (p + more >= b.length) return null;                            // (the header runs past what's here)
+  for (let i = 0; i < extra; i++) { const c = b[p++]; if ((c & 0xc0) !== 0x80) return null; v = v * 64 + (c & 0x3f); }
+  let n = bsc === 1 ? 192 : bsc <= 5 ? 576 << (bsc - 2) : bsc >= 8 ? 256 << (bsc - 8) : 0;
+  if (bsc === 6) n = b[p++] + 1;
+  else if (bsc === 7) { n = ((b[p] << 8) | b[p + 1]) + 1; p += 2; }
+  if (rc === 12) p += 1;
+  else if (rc === 13 || rc === 14) p += 2;
+  let crc = 0;
+  for (let i = o; i < p; i++) crc = FLAC_CRC8[crc ^ b[i]];
+  if (crc !== b[p] || n > hd.maxBlock) return null;
+  const s = variable ? v : v * hd.maxBlock;                        // a fixed block size counts frames
+  if (s >= hd.total) return null;
+  return { s, n: Math.min(n, hd.total - s), len: p + 1 - o };
+}
+
+export class FlacSource extends Source {
+  static async open(file) {
+    const hd = await parseFlacHeader(file);
+    if (!hd || !hd.total) return null;
+    try { decodeCtx(hd.sr); } catch { return null; }
+    const s = new FlacSource();
+    s.kind = "flac"; s.mode = "chunks"; s.file = file; s.hd = hd; s.channels = hd.ch;
+    s.known = [];                                                    // frame starts found so far, by sample: [{s, o}]
+    for (const p of [{ s: 0, o: hd.first }, ...hd.seek]) s._learn(p);
+    s.queue = Promise.resolve();
+    s.init(hd.sr, hd.total, (s0, s1) => { const p = s.queue.then(() => s._decode(s0, s1)); s.queue = p.catch(() => {}); return p; });
+    return (await s._check()) ? s : null;
+  }
+
+  _learn(f) {
+    const K = this.known;
+    let lo = 0, hi = K.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (K[m].s < f.s) lo = m + 1; else hi = m; }
+    if (K[lo]?.s === f.s) return;
+    if (K.length < 400000) K.splice(lo, 0, { s: f.s, o: f.o });
+  }
+
+  /** the frame that holds sample t: {s, n, o, end} (end = where the next frame starts) */
+  async _frameAt(t) {
+    const hd = this.hd, K = this.known, size = this.file.size;
+    let i = 0, j = K.length;
+    while (i < j) { const m = (i + j) >> 1; if (K[m].s <= t) i = m + 1; else j = m; }
+    let lo = K[i - 1], hi = K[i] || { s: hd.total, o: size };
+    // far apart: guess where t is from the bytes per sample between the two, look for a frame there, narrow down
+    const win = Math.min(4 << 20, Math.max(1 << 16, 2 * hd.maxFrame + 1024));
+    for (let tries = 0; hi.o - lo.o > 4 * win && tries < 40; tries++) {
+      const p = Math.round(lo.o + ((hi.o - lo.o) * (t - lo.s)) / Math.max(1, hi.s - lo.s) - win / 2);
+      const q = Math.max(lo.o + 1, Math.min(hi.o - win, p));
+      const buf = await u8(this.file, q, Math.min(size, q + win));
+      let f = null;
+      for (let k = 0; k + 6 <= buf.length && !f; k++) {
+        if (buf[k] !== 0xff) continue;
+        const g = flacFrameHeader(buf, k, hd);
+        if (!g || g.s <= lo.s || g.s >= hi.s) continue;
+        // only if the next frame follows it (a frame's data can look like a header now and then)
+        if (g.s + g.n >= hd.total) { f = { s: g.s, o: q + k }; break; }
+        for (let m = k + g.len; m + 6 <= buf.length; m++) {
+          if (buf[m] !== 0xff) continue;
+          const h2 = flacFrameHeader(buf, m, hd);
+          if (h2 && h2.s === g.s + g.n) { f = { s: g.s, o: q + k }; break; }
+        }
+      }
+      if (!f) break;
+      this._learn(f);
+      if (f.s <= t) lo = f; else hi = f;
+    }
+    // then frame after frame from lo (each must start where the one before ends, sample-wise)
+    const R = Math.max(win, 1 << 20);
+    let base = -1, buf = null;
+    const view = async (o, need) => {                                // buf holds [o, o + need) (or up to the end of the file)
+      if (base < 0 || o < base || (o + need > base + buf.length && base + buf.length < size)) { base = o; buf = await u8(this.file, o, Math.min(size, o + Math.max(R, need))); }
+      return o - base;
+    };
+    let at = lo.o, lastKept = lo.s;
+    const k0 = await view(at, 64);
+    let cur = flacFrameHeader(buf, k0, hd);
+    if (!cur || cur.s !== lo.s) {
+      const x = K.findIndex((p) => p.s === lo.s && p.o === lo.o);
+      if (x > 0) { K.splice(x, 1); return this._frameAt(t); }      // a wrong point in the file's seek table: go without it
+      throw new Error(`no FLAC frame at byte ${at}`);
+    }
+    for (;;) {
+      const next = cur.s + cur.n;
+      if (next >= hd.total) return { s: cur.s, n: cur.n, o: at, end: size };
+      let found = -1, nh = null;
+      for (let span = Math.max(1 << 16, hd.maxFrame + 64); ; span *= 4) {
+        const k = await view(at, span), stop = Math.min(buf.length - 6, k + span);
+        for (let q = k + cur.len; q <= stop && found < 0; q++) {
+          if (buf[q] !== 0xff) continue;
+          const g = flacFrameHeader(buf, q, hd);
+          if (g && g.s === next) { found = base + q; nh = g; }
+        }
+        if (found >= 0 || base + buf.length >= size || span >= 16 << 20) break;    // (a frame longer than STREAMINFO said: look further)
+      }
+      if (found < 0) throw new Error(`no FLAC frame after sample ${cur.s}`);
+      // (remembered about twice a second, and where this ends: files with tiny frames have millions)
+      if (t < next || next - lastKept >= hd.sr / 2) { this._learn({ s: next, o: found }); lastKept = next; }
+      if (t < next) return { s: cur.s, n: cur.n, o: at, end: found };
+      at = found; cur = nh;
+    }
+  }
+
+  /** a stream of just these frames: "fLaC" + this file's STREAMINFO saying how many samples they hold */
+  _wrap(bytes, samples) {
+    const head = new Uint8Array(4 + 4 + 34), info = this.hd.info.slice();
+    head.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34]);
+    info[13] = (info[13] & 0xf0) | (Math.floor(samples / 2 ** 32) & 0x0f);
+    info.set([(samples >>> 24) & 255, (samples >>> 16) & 255, (samples >>> 8) & 255, samples & 255], 14);
+    info.fill(0, 18, 34);                                              // no MD5 (it's for the whole file)
+    head.set(info, 8);
+    const out = new Uint8Array(head.length + bytes.length);
+    out.set(head); out.set(bytes, head.length);
+    return out;
+  }
+
+  async _decode(s0, s1, strict = false) {
+    const out = new Float32Array(Math.max(0, s1 - s0));
+    const lo = Math.max(0, s0), hi = Math.min(this.n, s1);
+    if (hi <= lo) return out;
+    let pcm, A, B;
+    try {
+      A = await this._frameAt(lo); B = await this._frameAt(hi - 1);
+      const want = B.s + B.n - A.s;
+      pcm = mixDown(await decodeCtx(this.hd.sr).decodeAudioData(this._wrap(await u8(this.file, A.o, B.end), want).buffer));
+      if (strict && pcm.length !== want) throw new Error(`a piece came out ${pcm.length} samples long instead of ${want}`);
+    } catch (e) {
+      if (strict || e.fileGone) throw e;                                // (a file that can't be read isn't damage: no silence kept for it)
+      console.warn(`Couldn't decode ${this.file.name} at ${(lo / this.sr).toFixed(1)} s`, e);
+      return out;
+    }
+    const p = Math.max(A.s, s0), q = Math.min(A.s + pcm.length, s1, this.n);   // FLAC has no delay: the first sample is A.s
+    if (q > p) out.set(pcm.subarray(p - A.s, q - A.s), p - s0);
+    return out;
+  }
+
+  /** the start as this browser decodes the file itself, and two overlapping pieces in the middle, must agree exactly */
+  async _check() {
+    const { sr } = this.hd;
+    try {
+      const len = Math.min(this.n, Math.round(sr * 8));
+      const H = await this._frameAt(len - 1);
+      const head = mixDown(await decodeCtx(sr).decodeAudioData(this._wrapHead(await u8(this.file, 0, H.end), H.s + H.n).buffer));
+      const mine = await this._decode(0, len, true);
+      let d = 0;
+      for (let i = 0; i < len; i++) d = Math.max(d, Math.abs((head[i] ?? 9) - mine[i]));
+      if (d > 1e-6) { console.warn(`FLAC pieces of ${this.file.name} don't match the browser's own reading: decoding it whole`); return false; }
+      const len2 = Math.round(sr * 2.5), sec = Math.round(sr);
+      const t = Math.max(0, Math.min(this.n - len2 - sec, Math.round(this.n / 2)));
+      const ov = Math.min(len2, this.n - t) - sec;
+      if (ov < 4096) return true;
+      const A = await this._decode(t, t + len2, true), B = await this._decode(t + sec, t + sec + len2, true);
+      for (let i = 0; i < ov; i++) if (Math.abs(A[i + sec] - B[i]) > 1e-6) { console.warn(`FLAC pieces of ${this.file.name} don't line up: decoding it whole`); return false; }
+      return true;
+    } catch (e) {
+      console.warn(`FLAC pieces of ${this.file.name} can't be decoded in this browser (${e.message || e}): decoding it whole`);
+      return false;
+    }
+  }
+
+  /** the file's start as it is (all its metadata), STREAMINFO saying it's only this long (so nothing makes room for the rest) */
+  _wrapHead(whole, samples) {
+    const out = whole.slice(), o = this.hd.infoAt;
+    if (o < 0 || o + 34 > out.length) return out;
+    out[o + 13] = (out[o + 13] & 0xf0) | (Math.floor(samples / 2 ** 32) & 0x0f);
+    out.set([(samples >>> 24) & 255, (samples >>> 16) & 255, (samples >>> 8) & 255, samples & 255], o + 14);
+    out.fill(0, o + 18, o + 34);
+    return out;
+  }
+}
+
+/** anything else the browser can decode (ogg, opus, ...): decoded once, kept as 16-bit mono */
 export class DecodedSource extends Source {
   static async open(file, onProgress) {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -561,7 +1177,7 @@ export class PartsSource {
 /** best way to read this file's audio */
 export async function openAudio(file, { mp4 = null, onProgress } = {}) {
   const e = EXT(file.name);
-  if (e === "wav" || e === "wave" || e === "bwf" || file.type === "audio/wav" || file.type === "audio/x-wav") {
+  if (["wav", "wave", "bwf", "aif", "aiff", "aifc", "caf"].includes(e) || /^audio\/(x-)?(wav|wave|aiff|caf)$/.test(file.type)) {
     const w = await WavSource.open(file);
     if (w) return w;
   }
@@ -570,6 +1186,18 @@ export async function openAudio(file, { mp4 = null, onProgress } = {}) {
       const m = await Mp4AudioSource.open(file, mp4);
       if (m) return m;
     } catch (err) { console.warn("mp4 audio demux failed", err); }
+  }
+  if (e === "mp3" || file.type === "audio/mpeg" || file.type === "audio/mp3") {
+    try {
+      const m = await Mp3Source.open(file, onProgress);
+      if (m) return m;
+    } catch (err) { console.warn("mp3 index failed", err); }
+  }
+  if (e === "flac" || file.type === "audio/flac" || file.type === "audio/x-flac") {
+    try {
+      const m = await FlacSource.open(file);
+      if (m) return m;
+    } catch (err) { console.warn("flac index failed", err); }
   }
   if (file.size > 900 * 1024 * 1024) throw new Error(`Can't read the sound of ${file.name} in the browser (too big to decode in one go). Add the separate audio file (.wav) instead.`);
   return DecodedSource.open(file, onProgress);

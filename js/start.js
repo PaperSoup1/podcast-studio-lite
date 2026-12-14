@@ -1,7 +1,7 @@
 // The first screen: drop the files (any number of videos, audio files and a transcript, or whole folders), check
 // whose they are, name the project, start. Also lists earlier projects saved in this browser.
 import { h, fmtBytes, fmtTime, fmtDur } from "./util.js";
-import { classify, videoMeta, parseWavHeader, SUB_EXT } from "./media.js";
+import { classify, videoMeta, parsePcmHeader, SUB_EXT } from "./media.js";
 import { isJunk, planTracks, episodesOf, personFolders } from "./intake.js";
 import { parseSubtitles } from "./srt.js";
 import { store } from "./store.js";
@@ -268,7 +268,7 @@ export class StartScreen {
           } else { item.bad = true; item.info = "can't be played in this browser (try Chrome or Edge, or a copy saved as .mp4)"; }
         }
       } else if (item.kind === "audio") {
-        const w = /\.wav$/i.test(f.name) ? await parseWavHeader(f) : null;
+        const w = /\.(wav|wave|bwf|aif|aiff|aifc|caf)$/i.test(f.name) ? await parsePcmHeader(f) : null;
         if (w && !w.unsupported) { item.duration = w.frames / w.sr; item.info = `${(w.sr / 1000).toFixed(1)} kHz · ${w.ch === 1 ? "mono" : w.ch + " ch"} · ${fmtTime(item.duration, { dec: 0 })}`; }
         else {
           const a = new Audio(); a.preload = "metadata";

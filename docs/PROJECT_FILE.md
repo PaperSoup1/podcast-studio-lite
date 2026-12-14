@@ -63,7 +63,8 @@ Times are **seconds on the original (uncut) timeline** unless a field name says 
   (transcript), `timeline`, `piece` (a split piece), `suggest`, `bulk` ("Cut all"), `pause`. `auto` is where the
   edges were first put and `a`/`b` where they ended up, so `a - auto.a` is the hand adjustment. `n` counts edge
   moves, `xf` is the crossfade in ms, `src` = `{t: transcript, i0, i1}` the word range it came from, `sid` the
-  suggestion it came from.
+  suggestion it came from. `label` (optional, 1.2.1): a few words on why the cut is there, written by whatever made
+  the project file; shown when pointing at the cut and in the fine-tune panel, in place of how it was made.
 - `mutes`: `[{id, track, a, b, via}]`: one mic silenced for a stretch.
 - `fixes`: `[{id, t, i0, i1, from, to, s, via, all, of}]`: spelling fixes on word ranges; `of` points to the fix
   that a "fix every copy" came from.

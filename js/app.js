@@ -9,6 +9,7 @@ import {
 import { parseSubtitles, cuesToWords, alignToReference, similarity } from "./srt.js";
 import { speechThreshold, speechLevel, captionSpeakers, assignSpeakers, HOP } from "./timing.js";
 import { findSuggestions, REASON_LABEL } from "./suggest.js";
+import { voiceCurve } from "./voice.js";
 import { openAudio, parseMp4, buildPeaks, buildEnv, videoMeta, Mp4AudioSource, PartsSource, composePeaks } from "./media.js";
 import { findLag, sumEnvs } from "./sync.js";
 import { planTracks } from "./intake.js";
@@ -547,6 +548,7 @@ class App {
     if (envs.some((e) => !e)) return;
     const thrs = envs.map(speechThreshold);
     this.envCache = { envs, thrs };
+    this.voiceCurves(envs);
     const trackCam = this.mics.map((m) => this.camGroups.find((g) => g.pi === m.pi)?.id || null);
     this.camPlan = autoCamPlan(envs, thrs, trackCam, this.duration, this.camGroups.map((g) => g.id));
     const T = this.project.transcripts;
@@ -564,6 +566,25 @@ class App {
     this.wordsChanged();
     this.changed({ render: true, quiet: true });
     this.updateStatus();
+  }
+
+  /**
+   * Voice cleanup (voice.js): each mic's rumble filter, smart mute between phrases and gentle compression, worked out
+   * from its loudness on the episode's clock. Playback and every export use the same curves.
+   */
+  voiceCurves(envs = this.envs()) {
+    const on = this.settings.voice !== false;
+    const t0 = performance.now();
+    for (const [k, m] of this.mics.entries()) m.curve = on && envs[k] ? voiceCurve(envs[k], m.speechDb) : null;
+    if (on) this.rec.add("voice", { ms: Math.round(performance.now() - t0), mics: this.mics.map((m) => ({ id: m.id, speechDb: m.speechDb ?? null })) });
+  }
+
+  setVoice(on, ctl) {
+    this.settings.voice = !!on;
+    this.log("setting", { key: "voice", to: !!on, ctl });
+    this.voiceCurves();
+    if (this.engine.playing && !this.engine.preview) this.engine.play(this.engine.rawNow());
+    this.save();
   }
 
   /** cues with "Name:" or <v Name> -> that person (wins over loudness) */
@@ -1665,7 +1686,7 @@ class App {
     this.engine.on("state", () => this.updateTransport());
     this.engine.on("ended", (e) => this.logUi("ended", { preview: e?.preview || null, at: this.engine.rawNow() }));
     this.engine.on("glitch", throttle((g) => this.logUi("glitch", g), 2000));
-    this.engine.on("error", (e) => toast(`Playback problem: ${e?.message || e}`, { kind: "error", ms: 6000 }));
+    this.engine.on("error", (e) => (e?.fileGone ? toast(e.message, { kind: "error", ms: 10000, key: "file-gone" }) : toast(`Playback problem: ${e?.message || e}`, { kind: "error", ms: 6000, key: "playback" })));
     this.setupSplitters();
     this.setupDrop();
     this.updateTips();
@@ -2039,16 +2060,17 @@ class App {
 
   settingsMenu(anchor) {
     const S = this.settings;
-    const segRow = (label, help, opts, cur, set) => h("div.set-row", h("div", h("b", label), help ? h("div.dim.small", help) : null),
+    const segRow = (label, help, opts, cur, set, key) => h("div.set-row", { "data-set": key }, h("div", h("b", label), help ? h("div.dim.small", help) : null),
       h("div.segs", opts.map(([v, l]) => h("button.seg" + (cur === v ? ".on" : ""), { onclick: (e) => { set(v); for (const b of e.currentTarget.parentElement.children) b.classList.toggle("on", b === e.currentTarget); } }, l))));
     const row = (label, key, opts, help) => segRow(label, help, opts, S[key], (v) => {
       const from = S[key]; S[key] = v; this.log("setting", { key, from, to: v });
       if (key === "pauseMin" || key === "pauseShow") { this.wordsChanged(); this.changed({ render: true, quiet: true }); }
       this.save();
-    });
+    }, key);
     const pop = h("div.settings",
       h("h3", "Settings"),
-      segRow("Automatic volume", "Evens out the voices so everyone is about as loud. Adjust a mic with its own slider.", [[true, "On"], [false, "Off"]], S.autoVolume !== false, (v) => this.setAutoVolume(v, "settings")),
+      segRow("Automatic volume", "Evens out the voices so everyone is about as loud. Adjust a mic with its own slider.", [[true, "On"], [false, "Off"]], S.autoVolume !== false, (v) => this.setAutoVolume(v, "settings"), "autoVolume"),
+      segRow("Voice cleanup", "Takes out rumble, turns each mic down between that person's phrases (less hiss and echo) and evens out loud and soft words.", [[true, "On"], [false, "Off"]], S.voice !== false, (v) => this.setVoice(v, "settings"), "voice"),
       h("div.set-sep"),
       row("Room kept before a cut", "padBefore", [[0.05, "50 ms"], [0.1, "100"], [0.15, "150"], [0.25, "250"]], "When you cut words: how much of the pause after the word before is kept."),
       row("Room kept after a cut", "padAfter", [[0.05, "50 ms"], [0.1, "100"], [0.15, "150"], [0.25, "250"]], "…and before the word after."),

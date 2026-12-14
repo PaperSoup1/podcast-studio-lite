@@ -1,7 +1,7 @@
 // The timeline: ruler, camera lanes (filmstrips), the words lane, one lane per mic (waveform), and an
 // overview strip. Every lane can be dragged taller/shorter on its own (the handle under its name). Canvas-drawn
 // so it stays fast with hours of audio.
-import { h, clamp, fmtTime, lowerBound, fmtDur, throttle } from "./util.js";
+import { h, clamp, fmtTime, lowerBound, fmtDur, throttle, escapeHtml } from "./util.js";
 import { peakRange, PEAK_BASE, ENV_HOP } from "./media.js";
 import { camAt } from "./monitor.js";
 import { menu } from "./ui.js";
@@ -824,7 +824,7 @@ export class Timeline {
     let s = "";
     if (ht.kind === "cut" || ht.kind === "cut-edge" || ht.kind === "join") {
       const c = A.edit.cuts.find((x) => x.id === ht.id);
-      if (c) s = `Cut ${fmtTime(c.a, { dec: 2 })} – ${fmtTime(c.b, { dec: 2 })} (${fmtDur(c.b - c.a)}) · ${c.via === "text" ? "from the transcript" : c.via === "suggest" ? "suggestion" : "timeline"}${c.n ? " · fine-tuned" : ""}<br><span class=dim>${ht.kind === "cut-edge" ? "drag to move this edge" : "double-click to fine-tune"}</span>`;
+      if (c) s = `Cut ${fmtTime(c.a, { dec: 2 })} – ${fmtTime(c.b, { dec: 2 })} (${fmtDur(c.b - c.a)}) · ${c.label ? escapeHtml(c.label) : c.via === "text" ? "from the transcript" : c.via === "suggest" ? "suggestion" : "timeline"}${c.n ? " · fine-tuned" : ""}<br><span class=dim>${ht.kind === "cut-edge" ? "drag to move this edge" : "double-click to fine-tune"}</span>`;
     } else if (ht.kind === "mute" || ht.kind === "mute-edge") s = `This mic is muted here (${A.mics.length > 2 ? "the others keep" : "the other keeps"} playing)<br><span class=dim>drag the edges · right-click to unmute</span>`;
     else if (ht.kind === "word") { const w = A.words()[ht.i]; s = `“${A.fixMap().get(ht.i)?.to || w.w}” ${fmtTime(w.s, { dec: 2 })} – ${fmtTime(w.e, { dec: 2 })}${w.src === "est" ? " <span class=dim>(estimated timing)</span>" : ""}`; }
     if (!s) { this.tip.classList.add("hidden"); return; }

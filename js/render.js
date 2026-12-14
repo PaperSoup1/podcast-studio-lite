@@ -6,7 +6,7 @@
 // first time something is exported.
 import { APP_NAME, APP_VERSION } from "./version.js";
 import { editedAudio } from "./export.js";
-import { wrapLines } from "./captions.js";
+import { wrapLines, baseDir, visualOrder, gap } from "./captions.js";
 import { lowerBound } from "./util.js";
 
 const MEDIABUNNY = "https://cdn.jsdelivr.net/npm/mediabunny@1.66.7/dist/bundles/mediabunny.min.mjs";
@@ -96,11 +96,14 @@ export function drawCaption(ctx, g, raw, style, W, H) {
   const blockH = lines.length * rowH + (lines.length - 1) * gapY;
   let y = style.pos === "top" ? H * 0.07 : style.pos === "middle" ? (H - blockH) / 2 : H * 0.93 - blockH;
   const hi = style.hi !== "none" ? CAP_HI[style.hi] : null;
+  const dir = baseDir(g.items.map((x) => x.text));                   // the line reads in its sentence's direction
   for (const line of lines) {
     const words = line.map((it) => (style.upper ? it.text.toUpperCase() : it.text));
     const space = ctx.measureText(" ").width;
     const widths = words.map((w) => ctx.measureText(w).width);
-    const tw = widths.reduce((s, x) => s + x, 0) + space * (words.length - 1);
+    const ord = visualOrder(words, dir);                             // left to right on screen: Arabic / Hebrew runs reversed
+    const gaps = ord.map((k, v) => (v ? (gap(words[Math.min(k, ord[v - 1])], words[Math.max(k, ord[v - 1])]) ? space : 0) : 0));
+    const tw = widths.reduce((s, x) => s + x, 0) + gaps.reduce((s, x) => s + x, 0);
     const x0 = (W - tw) / 2;
     if (style.box) {
       ctx.fillStyle = "rgba(0,0,0,0.62)";
@@ -108,13 +111,15 @@ export function drawCaption(ctx, g, raw, style, W, H) {
       ctx.fill();
     }
     let x = x0;
-    line.forEach((it, j) => {
+    ord.forEach((j, v) => {
+      const it = line[j];
+      x += gaps[v];
       const now = hi && raw >= it.s - 0.03 && raw < Math.max(it.e, it.s + 0.12);
       if (!style.box) { ctx.shadowColor = "rgba(0,0,0,0.9)"; ctx.shadowBlur = Math.round(fs * 0.25); ctx.shadowOffsetY = Math.round(fs * 0.06); }
       ctx.fillStyle = now ? hi : "#ffffff";
       ctx.fillText(words[j], x, y + rowH / 2);
       ctx.shadowColor = "transparent"; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
-      x += widths[j] + space;
+      x += widths[j];
     });
     y += rowH + gapY;
   }
@@ -146,9 +151,9 @@ function drawCover(ctx, pic, W, H, t) {
 
 /**
  * opts: {video (false = sound only), which ("mix" or a mic id, for sound only), width, height, fps, quality,
- *        captions, writable (FileSystemWritableFileStream; null = in memory), onProgress({done, total, preview}),
- *        isCancelled()}
- * -> {blob (in memory only), mime, ext, seconds (time taken), frames, vcodec, acodec}
+ *        captions, loudness (a LOUDNESS id from export.js), writable (FileSystemWritableFileStream; null = in memory),
+ *        onProgress({done, total, preview, measuring}), isCancelled()}
+ * -> {blob (in memory only), mime, ext, seconds (time taken), frames, vcodec, acodec, sound (loudness report)}
  */
 export async function renderEdit(A, opts) {
   const MB = await loadMediabunny();
@@ -170,7 +175,7 @@ export async function renderEdit(A, opts) {
   } else format = new Mp4OutputFormat({ fastStart: writable ? false : "in-memory" });
   const srcSr = A.mics.find((m) => opts.which == null || opts.which === "mix" || m.id === opts.which)?.src?.sr || 48000;
   const sr = srcSr === 44100 || srcSr === 48000 ? srcSr : 48000;
-  const audio = editedAudio(A, { which: opts.which || "mix", isCancelled, sampleRate: sr });
+  const audio = editedAudio(A, { which: opts.which || "mix", isCancelled, sampleRate: sr, loudness: opts.loudness || "off", channels: 2 });
   const acodec = await getFirstEncodableAudioCodec(format.getSupportedAudioCodecs().filter((c) => c === "aac" || c === "opus"), { numberOfChannels: 2, sampleRate: sr });
   if (!acodec) throw new Error("This browser can't encode sound. Use Chrome or Edge on a computer.");
   const ext = format instanceof WebMOutputFormat ? "webm" : withVideo ? "mp4" : "m4a";
@@ -201,6 +206,8 @@ export async function renderEdit(A, opts) {
     }
     const audioSource = new AudioSampleSource({ codec: acodec, quality });
     output.addAudioTrack(audioSource);
+    // the loudness of the whole mix is measured first (one gain for all of it, like a mastering engineer would)
+    await audio.prepare((f) => { if (cancelled()) throw new Error("cancelled"); onProgress?.({ done: 0, total: A.map.total, measuring: f }); });
     await output.start();
 
     // ---- what each frame of the result shows
@@ -280,7 +287,7 @@ export async function renderEdit(A, opts) {
     }
     const mime = format.mimeType || (ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4");
     const blob = writable ? null : new Blob([target.buffer], { type: mime });
-    return { blob, mime, ext, seconds: (performance.now() - t0) / 1000, frames: nFrames, vcodec, acodec };
+    return { blob, mime, ext, seconds: (performance.now() - t0) / 1000, frames: nFrames, vcodec, acodec, sound: audio.report() };
   } catch (e) {
     try { await output.cancel(); } catch { /* not started or already closed */ }
     throw e;

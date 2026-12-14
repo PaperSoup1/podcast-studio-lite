@@ -3,6 +3,90 @@
 Podcast Studio Lite uses [semantic versioning](https://semver.org): the version is shown on the start screen, in
 Settings and in Help, and written into every exported file.
 
+## 1.3.5 (2026-12-14)
+
+Fixed
+- The fine-tune panel showed "10 ms crossfade" for a cut that had no crossfade of its own (one from an older project
+  file) even when Settings said otherwise; it now shows, draws and starts from the crossfade the cut really plays with.
+
+Behind the scenes
+- Each row in Settings has a name (`data-set`), so a page that hosts the editor can find a row without relying on its
+  wording.
+
+## 1.3.4 (2026-12-14)
+
+Better
+- When a file can't be read any more while you edit (its drive unplugged, or the file moved or deleted), the editor
+  says so in plain words: "Can't read “guest.mp3” any more: is the drive or folder it's on still connected? Plug it
+  back in and try again." (before: "Playback problem: The object can not be found here."). It says it once, not
+  again with every move while you drag along the timeline. Plug the drive back in and press play: it carries on, with
+  nothing to open again. An export that stops this way says your edit is safe.
+
+Fixed
+- An MP3 or FLAC whose drive was unplugged while it played could stay silent at that spot after it was plugged back
+  in, until the project was opened again (since 1.3.1).
+
+## 1.3.3 (2026-12-14)
+
+Better
+- FLAC files are read a few seconds at a time too, instead of being decoded whole first: a long FLAC opens at once
+  and takes little memory (a one-hour FLAC: under 300 MB while opening, 125 MB afterwards; decoded whole, a recording
+  that long took over 4 GB), and FLAC files over 900 MB, which couldn't be opened at all, now can. The part you jump
+  to is found by its place in the file (the file's seek table helps when it has one), so a jump into the middle of a
+  long file is instant. Every sample is exactly what the browser itself decodes; a FLAC a browser reads in some other
+  way is decoded whole, as before.
+
+## 1.3.2 (2026-12-14)
+
+Better
+- AIFF and CAF files (what Mac recording and music apps save when the sound isn't compressed) are read straight
+  from the file, the way WAV files are: any length opens at once and takes little memory. With a one-hour AIFF the
+  page used almost 6 GB of memory while opening it and 3.6 GB afterwards; now under 400 MB, and under 200 MB
+  afterwards. They now open in Chrome, Edge and Firefox too, which can't read AIFF or CAF themselves (there, play them
+  at 1× speed: the faster and slower speeds use the browser's own player). Every sample is exactly what ffmpeg reads.
+  Compressed AIFF-C and CAF files (Apple Lossless, µ-law, AAC) are decoded by the browser, as before.
+- WAV files with 64-bit floating-point samples open too.
+- A file whose name doesn't match what's in it (an AIFF called .wav) is read by what's in it.
+
+## 1.3.1 (2026-12-14)
+
+Better
+- Long MP3s open at once and take very little memory: the file is read a few seconds at a time, the way WAV and M4A
+  files already were, instead of being decoded whole first. With a one-hour MP3 the page used over 4 GB of memory
+  while opening it (enough to crash the page on many computers) and still 2.3 GB afterwards, and the editor took
+  over 5 seconds to open; now under 300 MB while opening, 130 MB afterwards, and half a second. Every sample is where it was before: before using the file this way, the
+  app checks it against the browser's own reading of the start of the file, and an MP3 a browser reads in some
+  other way is decoded whole, as before. Damaged parts of a file are stepped over the same way the browser does.
+
+## 1.3.0 (2026-12-13)
+
+New
+- Voice cleanup (Settings, on by default): every mic gets a rumble filter (80 Hz), is turned down between that
+  person's phrases so hiss and room echo don't add up (it opens a moment before they speak and holds a moment
+  after, so no word is clipped), and is gently compressed (2:1) so loud and soft words sit closer together. Playback
+  and every export sound the same. A very quietly recorded mic is treated like the hissy mic it becomes once it's
+  raised.
+- Loudness on export: −14 LUFS (video sites and streaming services), −16 LUFS (podcast apps) or as it sounds. The
+  whole mix is measured first (ITU-R BS.1770, the same reading a loudness meter gives), then raised or lowered as one
+  piece, and a look-ahead limiter keeps every peak, including the ones between samples, under −1 dB. A mono WAV comes
+  out 3 dB lower so it sounds the same on both speakers. The finished screen shows the loudness and peak that came
+  out.
+
+Better
+- The limiter on exports looks ahead and lowers the level smoothly before a loud moment, instead of rounding the
+  peaks off (which could add a little distortion when a quiet voice was raised a lot).
+- Captions in any language, including switches mid-sentence: Arabic and Hebrew words read right to left in the
+  preview, the .srt and the exported video (an English sentence with Arabic words in it stays left to right, and the
+  other way round); no spaces between Chinese, Japanese or Thai words; Chinese, Japanese and Korean characters count
+  double toward the line length, so their lines aren't twice as wide as English ones. English captions are exactly as
+  before.
+
+## 1.2.1 (2026-12-12)
+
+New
+- A cut in a project file can say why it's there (`label`, see docs/PROJECT_FILE.md): handy when another tool made
+  the edit. The label shows when you point at the cut on the timeline and in the fine-tune panel.
+
 ## 1.2.0 (2026-12-12)
 
 New

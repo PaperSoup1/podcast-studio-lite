@@ -3,7 +3,7 @@
 // or was asked to send it.
 import { h, fmtTime, fmtWait, downloadBlob, safeFileName } from "./util.js";
 import { renderEdit, loadMediabunny, sizeChoices, estimateBytes, learnSizeRatio, QUALITIES } from "./render.js";
-import { renderEditedWav, buildLogMarkdown } from "./export.js";
+import { renderEditedWav, buildLogMarkdown, LOUDNESS, TRUE_PEAK } from "./export.js";
 import { icon } from "./icons.js";
 import { toast } from "./ui.js";
 
@@ -70,8 +70,17 @@ export function openExport(A, { tab } = {}) {
     captions: !!A.captions.style.on && hasWords,
     aFormat: prefs.aFormat === "m4a" ? "m4a" : "wav",
     aWhich: "mix",
+    // loudness: a video usually goes to a video site (-14 LUFS), the sound alone to podcast apps (-16 LUFS)
+    loudV: LOUDNESS.some((x) => x.id === prefs.loudV) ? prefs.loudV : "-14",
+    loudA: LOUDNESS.some((x) => x.id === prefs.loudA) ? prefs.loudA : "-16",
   };
-  const savePrefs = () => localStorage.setItem("psl.export", JSON.stringify({ size: st.size, fps: st.fps, quality: st.quality, aFormat: st.aFormat }));
+  const savePrefs = () => localStorage.setItem("psl.export", JSON.stringify({ size: st.size, fps: st.fps, quality: st.quality, aFormat: st.aFormat, loudV: st.loudV, loudA: st.loudA }));
+  const loudRow = (key, mono) => {
+    const cur = LOUDNESS.find((x) => x.id === st[key]) || LOUDNESS[0];
+    const hint = cur.target == null ? "Exported as you hear it; a limiter only keeps it from clipping."
+      : `Made as loud as ${cur.hint} play it, with every peak under ${TRUE_PEAK} dB.${mono ? " A mono WAV comes out 3 dB lower: it sounds the same once it plays on both speakers." : ""}`;
+    return row("Loudness", segs(LOUDNESS.map((x) => [x.id, x.label]), st[key], (v) => { st[key] = v; savePrefs(); }), hint);
+  };
 
   const box = h("div.modal.export-box", { role: "dialog", "aria-label": "Export" });
   const bg = h("div.modal-bg.export", box);
@@ -113,11 +122,12 @@ export function openExport(A, { tab } = {}) {
         row("Frame rate", fpsSel),
         row("Quality", segs(QUALITIES.map((q) => [q.id, q.label]), st.quality, (v) => { st.quality = v; savePrefs(); })),
         row("Captions", h("label.check", capBox, hasWords ? " Show captions in the video" : " No transcript, so no captions"), hasWords ? "Uses your caption style (Aa under the video)." : null),
+        loudRow("loudV", false),
         info);
       const cs = camSummary();
       info.replaceChildren(...[h("span", `MP4 · ${fmtTime(A.map.total, { dec: 0 })} long`), h("span.ex-size", ""), cs ? h("span", cs) : null].filter(Boolean));
       estimateBytes({ width: size.w, height: size.h, quality: st.quality, seconds: A.map.total }).then((b) => { info.querySelector(".ex-size").textContent = `about ${fmtBytes(b)}`; });
-      primary = h("button.primary", { onclick: () => run({ video: true, width: size.w, height: size.h, fps, quality: st.quality, captions: st.captions }) }, icon("upload", 15), " Export video");
+      primary = h("button.primary", { onclick: () => run({ video: true, width: size.w, height: size.h, fps, quality: st.quality, captions: st.captions, loudness: st.loudV }) }, icon("upload", 15), " Export video");
     } else if (st.tab === "audio") {
       const whichSel = A.mics.length > 1 ? h("select", { onchange: () => { st.aWhich = whichSel.value; } },
         h("option", { value: "mix", selected: st.aWhich === "mix" }, "All voices, mixed"),
@@ -125,10 +135,11 @@ export function openExport(A, { tab } = {}) {
       body = h("div.ex-body",
         row("Format", segs([["wav", "WAV"], ["m4a", "M4A"]], st.aFormat, (v) => { st.aFormat = v; savePrefs(); }), st.aFormat === "wav" ? "Uncompressed, best for further editing." : "Compressed, much smaller. Plays everywhere."),
         whichSel ? row("Tracks", whichSel) : null,
+        loudRow("loudA", st.aFormat === "wav"),
         info);
       const bytes = st.aFormat === "wav" ? A.map.total * (A.mics[0]?.src?.sr || 48000) * 2 : A.map.total * 192e3 / 8;
       info.replaceChildren(h("span", `${st.aFormat.toUpperCase()} · ${fmtTime(A.map.total, { dec: 0 })} long`), h("span", `about ${fmtBytes(bytes)}`), h("span", "Volumes, mutes and crossfades included"));
-      primary = h("button.primary", { onclick: () => run({ video: false, which: st.aWhich, format: st.aFormat }) }, icon("upload", 15), " Export audio");
+      primary = h("button.primary", { onclick: () => run({ video: false, which: st.aWhich, format: st.aFormat, loudness: st.loudA }) }, icon("upload", 15), " Export audio");
     } else {
       const item = (ic, title, sub, fn) => h("div.ex-file", h("div.ex-file-ic", icon(ic, 18)), h("div.ex-file-txt", h("b", title), h("div.ex-hint", sub)), h("button", { onclick: fn }, icon("download", 15), " Download"));
       const save = (what, text, name) => { A.log("export", { what, bytes: text.length }); downloadBlob(new Blob([text], { type: "text/plain" }), `${base} - ${name}`); A.save(); };
@@ -182,15 +193,16 @@ export function openExport(A, { tab } = {}) {
       pct.textContent = `${Math.floor(f * 100)}%`;
       const el = (performance.now() - t0) / 1000;
       const eta = f > 0.02 && el > 3 ? (el / f) * (1 - f) : null;
-      line.textContent = p.finishing ? "Finishing the file…" : `${fmtTime(p.done, { dec: 0 })} of ${fmtTime(total, { dec: 0 })}${eta != null ? ` · about ${fmtWait(eta)} left` : ""}`;
+      line.textContent = p.measuring != null ? `Measuring the loudness… ${Math.floor(p.measuring * 100)}%`
+        : p.finishing ? "Finishing the file…" : `${fmtTime(p.done, { dec: 0 })} of ${fmtTime(total, { dec: 0 })}${eta != null ? ` · about ${fmtWait(eta)} left` : ""}`;
       if (p.preview) pctx.drawImage(p.preview, 0, 0, preview.width, preview.height);
     };
     A.log("export-start", { what: o.video ? "video" : "audio", ...o, kind: target?.kind || "download" });
     try {
       let res;
       if (isWav) {
-        const out = await renderEditedWav(A, { which: o.which || "mix", writable: target.writable, onProgress: (f) => progress({ done: f * total }), isCancelled: () => cancel });
-        res = { blob: out instanceof Blob ? out : null, ext: "wav", mime, seconds: (performance.now() - t0) / 1000 };
+        const out = await renderEditedWav(A, { which: o.which || "mix", writable: target.writable, loudness: o.loudness, onMeasure: (f) => progress({ done: 0, measuring: f }), onProgress: (f) => progress({ done: f * total }), isCancelled: () => cancel });
+        res = { blob: out.blob || null, ext: "wav", mime, seconds: (performance.now() - t0) / 1000, sound: out.sound };
       } else {
         res = await renderEdit(A, { ...o, writable: target.writable, onProgress: progress, isCancelled: () => cancel });
       }
@@ -204,8 +216,9 @@ export function openExport(A, { tab } = {}) {
         const est = await estimateBytes({ width: o.width, height: o.height, quality: o.quality, seconds: total, raw: true });
         learnSizeRatio(bytes, est, (await estimateBytes({ quality: o.quality, seconds: total, video: false })));
       }
+      if (res.sound) A.log("export-sound", res.sound);
       A.save();
-      done({ name: outName, bytes, seconds: res.seconds, saved: target?.kind === "file", file: target?.kind === "file" ? null : file, video: !!o.video });
+      done({ name: outName, bytes, seconds: res.seconds, saved: target?.kind === "file", file: target?.kind === "file" ? null : file, video: !!o.video, sound: res.sound });
     } catch (e) {
       await dropTarget(target);
       busy = false;
@@ -235,6 +248,7 @@ export function openExport(A, { tab } = {}) {
         h("h2", "Export complete"),
         h("div.ex-done-name", r.name),
         h("div.dim", `${fmtTime(A.map.total, { dec: 0 })} · ${fmtBytes(r.bytes)} · made in ${fmtWait(r.seconds)}`),
+        r.sound?.lufs != null ? h("div.dim", `Loudness ${String(r.sound.lufs).replace("-", "−")} LUFS · peaks ${String(r.sound.truePeak).replace("-", "−")} dB`) : null,
         h("p.dim", r.saved ? "Saved where you chose." : "Saved to your Downloads folder."),
         again),
       h("div.ex-proj",
@@ -247,7 +261,7 @@ export function openExport(A, { tab } = {}) {
   function failed(e) {
     box.replaceChildren(head("Export didn't finish"),
       h("div.ex-body", h("p", String(e?.message || e)),
-        h("p.dim", e?.network ? "Your edit is safe: nothing is lost." : "Your edit is safe. Try again, or try a smaller resolution. Chrome or Edge on a computer works best.")),
+        h("p.dim", e?.network || e?.fileGone ? "Your edit is safe: nothing is lost." : "Your edit is safe. Try again, or try a smaller resolution. Chrome or Edge on a computer works best.")),
       h("div.ex-foot", h("div.spacer"), h("button", { onclick: close }, "Close"), h("button.primary", { onclick: () => settings() }, "Back")));
   }
 

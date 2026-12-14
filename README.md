@@ -1,6 +1,6 @@
 # Podcast Studio Lite
 
-**Version 1.2.0** · [What's new](CHANGELOG.md)
+**Version 1.3.5** · [What's new](CHANGELOG.md)
 
 A podcast editor that runs in your browser. Drop in the recording, cut by the words in the transcript, fine-tune
 every cut by ear, balance the voices, and export the finished video with captions. Your files never leave your
@@ -11,7 +11,7 @@ computer: there is no upload and no account.
 | | |
 |---|---|
 | Video | one file per camera, as many as there are: `.mp4`, `.mov`, `.m4v`, `.webm`, `.3gp` (`.mkv` where the browser plays it) |
-| Audio | one file per mic, as many as there are: `.wav` is best (also `.bwf`); `.m4a`, `.mp3`, `.flac`, `.aac`, `.ogg`, `.opus`, `.aiff`, `.caf` work |
+| Audio | one file per mic, as many as there are: `.wav` is best (also `.bwf`); `.m4a`, `.mp3`, `.flac`, `.aac`, `.ogg`, `.opus`, `.aiff`, `.caf` work. `.wav`, `.aiff`, `.caf`, `.flac`, `.m4a` and `.mp3` are read a few seconds at a time, so any length is fine; the others are read whole, which needs a lot of memory for recordings over an hour or so |
 | Transcript | optional: subtitles (`.srt`, `.vtt`, `.sbv`, `.ass`, `.ssa`), or a transcript from a transcription tool as `.json` (word timings are kept) or `.txt` with times in it; ideally with the speakers' names (or let the app write one) |
 | Project file | a `.md` project file saved earlier, to carry on with that edit |
 
@@ -58,6 +58,9 @@ or the whole folder they're in (folders inside it count too).
   or keep, one by one or all at once. Nothing is cut without you.
 - **Automatic volume.** Each voice is brought to the same loudness, with a limiter so nothing clips. Every mic keeps
   its own slider on top of that (Settings turns the automatic part off).
+- **Voice cleanup.** Each mic gets a rumble filter, is turned down between that person's phrases (less hiss, less
+  echo of the others in the room) and is gently compressed so loud and soft words sit closer together. What you hear
+  is what the export gets. Settings turns it off.
 - **Captions.** Shown on the video and burned into the export. Style them with **Aa**: size, position, highlight.
 
 Press <kbd>?</kbd> in the app for help and every shortcut. Shortcuts can be changed under Settings ▸ Keyboard
@@ -69,6 +72,9 @@ shortcuts.
 
 - **Video** (`.mp4`, H.264 and AAC): the finished edit with the cameras, volumes, mutes, crossfades and captions
   applied, at the resolution and frame rate you choose.
+- **Loudness**, for the video and the sound alike: −14 LUFS (how loud video sites and streaming services play
+  things), −16 LUFS (podcast apps) or as it sounds. The whole mix is measured first, then raised or lowered as one
+  piece, with every peak kept under −1 dB (true peak), and the finished screen says what came out.
 - **Audio only:** the mixed sound as `.wav` or `.m4a`, or one mic on its own.
 - **Captions & text:** `.srt` captions timed to the edit (or to the original recording), and a plain transcript.
 

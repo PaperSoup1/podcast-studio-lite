@@ -2,6 +2,7 @@
 // like it will in the final (short crossfade at every join, mic mutes applied, nothing skipped late).
 // Faster speeds use the browser's own players (pitch kept) and jump over cuts - fine for skimming.
 import { Emitter, clamp, dbToGain, lowerBound } from "./util.js";
+import { readFiltered, applyCurve } from "./voice.js";
 
 const LOOKAHEAD = 0.9;      // seconds of sound queued ahead
 const LEAD = 0.1;           // delay before the first sound (time to read the first chunk)
@@ -249,13 +250,14 @@ export class Engine extends Emitter {
       const off = (t.offset || 0) * sr;
       const s0 = a - off, s1 = b - off;
       let pcm;
-      if (t.src.sr === sr) pcm = await t.src.readSamples(Math.round(s0), Math.round(s0) + n);
-      else pcm = interp(await t.src.readSamples(Math.floor((s0 * t.src.sr) / sr) - 1, Math.ceil((s1 * t.src.sr) / sr) + 2), (s0 * t.src.sr) / sr - (Math.floor((s0 * t.src.sr) / sr) - 1), t.src.sr / sr, n);
+      if (t.src.sr === sr) pcm = await readVoice(t, Math.round(s0), Math.round(s0) + n);
+      else pcm = interp(await readVoice(t, Math.floor((s0 * t.src.sr) / sr) - 1, Math.ceil((s1 * t.src.sr) / sr) + 2), (s0 * t.src.sr) / sr - (Math.floor((s0 * t.src.sr) / sr) - 1), t.src.sr / sr, n);
       return { t, pcm };
     }));
     if (gen !== this.gen) return;
     for (const { t, pcm } of bufs) {
       applyMutes(pcm, this.mutes, t.id, a / sr, sr);
+      if (t.curve) applyCurve(pcm, t.curve, a / sr, sr);
       fade(pcm, f.xin * 2, f.xout * 2, f.edgeIn, f.edgeOut);
       const buf = this.ctx.createBuffer(1, n, sr);
       buf.copyToChannel(pcm, 0);
@@ -339,9 +341,12 @@ export class Engine extends Emitter {
     for (const t of this.tracks) {
       if (!t.src) continue;
       const s0 = Math.round((raw - (t.offset || 0)) * t.src.sr);
-      let pcm = await t.src.readSamples(s0, s0 + Math.round(len * t.src.sr));
+      let pcm;
+      try { pcm = await readVoice(t, s0, s0 + Math.round(len * t.src.sr)); }
+      catch (e) { this.emit("error", e); return; }                     // (a file gone mid-drag: said once, not thrown at the timeline)
       if (t.src.sr !== sr) pcm = interp(pcm, 0, t.src.sr / sr, n);
       applyMutes(pcm, this.mutes, t.id, raw, sr);
+      if (t.curve) applyCurve(pcm, t.curve, raw, sr);
       fade(pcm, 0, 0, Math.round(0.008 * sr), Math.round(0.012 * sr));
       const buf = this.ctx.createBuffer(1, pcm.length, sr);
       buf.copyToChannel(pcm, 0);
@@ -373,6 +378,11 @@ function players(t) {
   if (t.parts?.length > 1) return t.parts.filter((p) => p.el).map((p) => (p.player ||= { el: p.el, at: () => p.offset, dur: p.src.duration }));
   // (a recording rests once it has run out, instead of being asked to play past its end on every frame)
   return t.el ? [(t.player ||= { el: t.el, at: () => t.offset || 0, dur: t.src?.duration || Infinity })] : [];
+}
+
+/** a track's samples [s0, s1) at its own rate: with the rumble filter when voice cleanup is on (t.curve) */
+function readVoice(t, s0, s1) {
+  return t.curve ? readFiltered((p, q) => t.src.readSamples(p, q), s0, s1, t.src.sr) : t.src.readSamples(s0, s1);
 }
 
 /** sample x at positions p0 + k*step (k = 0..n-1), linear interpolation */

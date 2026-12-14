@@ -21,6 +21,9 @@ export class RefinePanel {
 
   get isOpen() { return !!this.cut; }
 
+  /** the crossfade a cut plays with: its own, else the one for new cuts (Settings), as the engine does */
+  xfOf(c) { return c?.xf ?? this.app.settings?.xf ?? 10; }
+
   build() {
     const A = this.app;
     this.title = h("div.rf-title");
@@ -103,13 +106,13 @@ export class RefinePanel {
     if (this.cut && this.cut.id !== id) this.finish("switched");
     const first = !this.cut;
     this.cut = c;
-    this.session = { id: c.id, via, at: performance.now(), a0: c.a, b0: c.b, xf0: c.xf ?? 10, moves: 0, plays: 0, kinds: {} };
+    this.session = { id: c.id, via, at: performance.now(), a0: c.a, b0: c.b, xf0: this.xfOf(c), moves: 0, plays: 0, kinds: {} };
     A.refineCutId = c.id;
     this.span = { a: 0.5, b: 0.5 };
     this.active = "a";
     this.el.classList.remove("hidden");
     this.root.classList.add("refining");
-    A.log("refine-open", { id: c.id, via, a: c.a, b: c.b, auto: c.auto, xf: c.xf ?? 10, n: c.n || 0, cutVia: c.via, words: A.wordsText(c.a, c.b, 0.5) });
+    A.log("refine-open", { id: c.id, via, a: c.a, b: c.b, auto: c.auto, xf: this.xfOf(c), n: c.n || 0, cutVia: c.via, words: A.wordsText(c.a, c.b, 0.5) });
     this.refresh();
     if (first) A.timeline.showRange(c.a - 1, c.b + 1);
     A.seek(Math.max(0, c.a - 1.5), "refine");
@@ -126,9 +129,10 @@ export class RefinePanel {
     if (c !== this.cut) { this.cut = c; A.refineCutId = c.id; }
     const i = A.edit.cuts.indexOf(c);
     this.counter.textContent = `${i + 1} of ${A.edit.cuts.length}`;
-    const how = { text: "made from the transcript", suggest: "a suggestion you cut", bulk: "from “Cut all fillers”", pause: "a pause you cut", piece: "a piece you split off" }[c.via] || "made on the timeline";
+    // (a cut that came with a project file may say where it's from: its label)
+    const how = c.label || { text: "made from the transcript", suggest: "a suggestion you cut", bulk: "from “Cut all fillers”", pause: "a pause you cut", piece: "a piece you split off" }[c.via] || "made on the timeline";
     this.headInfo.replaceChildren(h("b", `${fmtTime(c.a, { dec: 3 })} – ${fmtTime(c.b, { dec: 3 })}`), h("span.dim", ` · removes ${fmtDur(c.b - c.a)} · ${how}`));
-    for (const b of this.xfBtns) b.classList.toggle("on", XF[this.xfBtns.indexOf(b)] === (c.xf ?? 10));
+    for (const b of this.xfBtns) b.classList.toggle("on", XF[this.xfBtns.indexOf(b)] === this.xfOf(c));
     this.edgeA.box.classList.toggle("active", this.active === "a");
     this.edgeB.box.classList.toggle("active", this.active === "b");
     for (const E of [this.edgeA, this.edgeB]) {
@@ -146,7 +150,7 @@ export class RefinePanel {
     const cur = A.edit.cuts.find((x) => x.id === s.id) || c;
     A.log("refine-close", {
       id: s.id, result, secs: Math.round((performance.now() - s.at) / 100) / 10, moves: s.moves, plays: s.plays, kinds: s.kinds,
-      from: { a: s.a0, b: s.b0, xf: s.xf0 }, to: cur ? { a: cur.a, b: cur.b, xf: cur.xf ?? 10 } : null,
+      from: { a: s.a0, b: s.b0, xf: s.xf0 }, to: cur ? { a: cur.a, b: cur.b, xf: this.xfOf(cur) } : null,
       da: cur ? Math.round((cur.a - s.a0) * 1000) : null, db: cur ? Math.round((cur.b - s.b0) * 1000) : null,
     });
     this.session = null;
@@ -199,7 +203,7 @@ export class RefinePanel {
 
   setXf(ms) {
     const A = this.app, c = this.cut;
-    if (!c || (c.xf ?? 10) === ms) return;
+    if (!c || this.xfOf(c) === ms) return;
     A.cmd.setXf(c.id, ms, "refine");
     this.refresh();
     if (this.autoPlay) this.playKind("through", { short: true, auto: true });
@@ -518,7 +522,7 @@ export class RefinePanel {
     g.fillRect(ex - 1, 0, 2.5, H);
     g.beginPath(); g.moveTo(ex - 6, 0); g.lineTo(ex + 7, 0); g.lineTo(ex + 0.5, 8); g.fill();
     // crossfade zone: the engine lets each side run on xf/2 into the cut and fades them over each other
-    const xf = (cut.xf ?? 10) / 1000 / 2;
+    const xf = this.xfOf(cut) / 1000 / 2;
     if (xf > 0) {
       const zw = X(t0 + xf) - X(t0);
       g.fillStyle = "rgba(255,201,60,.15)";
@@ -568,6 +572,6 @@ export class RefinePanel {
       }
     });
     g.fillStyle = "#ffc93c"; g.fillRect(half - 1, 0, 2, H);
-    this.joinInfo.textContent = `${fmtTime(cut.a, { dec: 3 })} ⟶ ${fmtTime(cut.b, { dec: 3 })} · ${cut.xf ?? 10} ms crossfade · click to play from there`;
+    this.joinInfo.textContent = `${fmtTime(cut.a, { dec: 3 })} ⟶ ${fmtTime(cut.b, { dec: 3 })} · ${this.xfOf(cut)} ms crossfade · click to play from there`;
   }
 }
