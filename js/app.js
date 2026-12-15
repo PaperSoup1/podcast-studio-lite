@@ -28,7 +28,7 @@ import { icon } from "./icons.js";
 import { openExport } from "./exporter.js";
 import { store, fileSig } from "./store.js";
 import { StartScreen } from "./start.js";
-import { LocalTranscriber, MODELS } from "./transcribe.js";
+import { LocalTranscriber, AUTO, languageChoices, languageName, languageOf, modelsFor, defaultModel } from "./transcribe.js";
 import { toast, menu, dialog, prompt, isTyping, closeMenu } from "./ui.js";
 
 const $ = (s) => document.querySelector(s);
@@ -276,7 +276,7 @@ class App {
     const T = d.transcripts || {};
     const U = uploadedOf(T);                      // project files from early builds used another key
     const rv = U ?{ name: U.name, cues: (U.cueList || []).map((c, i) => ({ a: c[0], b: c[1], text: c[2], spk: c[3] ?? null, i })), words: unpackWords(U.words), fit: U.fit || { how: "from project file" } } : null;
-    const lc = T.local ? { model: T.local.model, device: T.local.device, words: unpackWords(T.local.words), done: !!T.local.done, next: T.local.done ? d.duration : (T.local.words?.length ? T.local.words[T.local.words.length - 1][1] / 1000 : 0) } : null;
+    const lc = T.local ? { model: T.local.model, language: T.local.language, device: T.local.device, words: unpackWords(T.local.words), done: !!T.local.done, next: T.local.done ? d.duration : (T.local.words?.length ? T.local.words[T.local.words.length - 1][1] / 1000 : 0) } : null;
     const tracks = {};
     for (const t of d.tracks || []) tracks[t.id] = { gainDb: t.gainDb || 0, trimDb: t.trimDb ?? undefined, autoGain: t.autoGain ?? undefined, offset: t.offset || 0, parts: t.parts ? Object.fromEntries(t.parts.map((x) => [x.file, x.offset])) : undefined };
     return {
@@ -1492,42 +1492,87 @@ class App {
     if (L && !L.done) {
       return h("div.tx-banner",
         h("div.tb-row", h("span.tb-text", `Transcribed up to ${fmtTime(L.next || 0, { dec: 0 })} of ${fmtTime(this.duration, { dec: 0 })}.`),
-          h("button.primary", { onclick: () => this.startLocal({ model: L.model, gpu: L.device === "webgpu", resume: true }) }, "Continue"),
-          h("button", { onclick: () => this.startLocal({ model: L.model, gpu: L.device === "webgpu", resume: false }) }, "Start over")));
+          h("button.primary", { onclick: () => this.startLocal({ model: L.model, language: languageOf(L), gpu: L.device === "webgpu", resume: true }) }, "Continue"),
+          h("button", { title: "Choose the language and the quality again", onclick: () => this.redoLocal() }, "Start over…")));
+    }
+    if (L?.words?.length) {
+      const lang = languageOf(L);
+      return h("div.tx-made", h("span", lang && lang !== AUTO ? `Made by this app, in ${languageName(lang)}.` : "Made by this app."),
+        h("button.link", { title: "Wrong language, or too many mistakes? Choose again.", onclick: () => this.redoLocal() }, "Make it again…"));
     }
     return null;
   }
 
-  localPanel() {
+  /** the choices for the automatic transcript: language, quality, graphics card -> {els, value()} */
+  localChoices() {
     const L = this.project.transcripts.local;
+    let language = languageOf(L) || localStorage.getItem("psl.language") || "en";
+    const langs = languageChoices();
+    if (!langs.some((l) => l.code === language)) language = "en";
+    let model = modelsFor(language).find((m) => m.id === L?.model)?.id || defaultModel(language).id;
+    const gpuOk = "gpu" in navigator;
+    const gpu = h("input", { type: "checkbox", checked: gpuOk && L?.device === "webgpu", disabled: !gpuOk, onchange: () => draw() });
+    const cards = h("div.choices");
+    const draw = () => {
+      const list = modelsFor(language);
+      if (!list.some((m) => m.id === model)) model = defaultModel(language).id;
+      cards.replaceChildren(...list.map((m) => h("label.choice" + (m.id === model ? ".on" : ""),
+        h("input", { type: "radio", name: "lm", value: m.id, checked: m.id === model, onchange: () => { model = m.id; draw(); cards.querySelector("input:checked").focus(); } }),
+        h("div", h("b", m.label), h("div.dim.small", [`${m.mb[gpu.checked ? 1 : 0]} MB download`, m.note].filter(Boolean).join(" · "))))));
+    };
+    const pick = h("select", { "aria-label": "Language spoken in the recording", onchange: () => { language = pick.value; draw(); } },
+      langs.map((l) => h("option", { value: l.code, selected: l.code === language }, l.label)));
+    draw();
+    return {
+      els: [
+        h("label.lang", h("span", "Language spoken in the recording"), pick),
+        cards,
+        h("label.check" + (gpuOk ? "" : ".disabled"), gpu, gpuOk ? " Use the graphics card (faster on most computers)" : " Graphics card: not available in this browser"),
+      ],
+      value: () => ({ language, model, gpu: gpu.checked }),
+    };
+  }
+
+  localPanel() {
     const job = this.localJob;
     if (job?.running) return h("div.local-panel", this.transcriptBanner(), h("p.dim", "Words appear here as they're recognized. You can keep editing meanwhile; keep this tab open."));
-    let model = L?.model || MODELS.find((m) => m.def).id;
-    const lang = h("label.lang" + (MODELS.find((m) => m.id === model)?.en ? ".hidden" : ""), "Language code (leave empty to detect it): ", h("input.input.small", { type: "text", placeholder: "es, de, fr…", id: "local-lang" }));
-    const cards = MODELS.map((m) => h("label.choice" + (m.id === model ? ".on" : ""),
-      h("input", { type: "radio", name: "lm", value: m.id, checked: m.id === model, onchange: () => { model = m.id; lang.classList.toggle("hidden", m.en); for (const c of cards) c.classList.toggle("on", c.querySelector("input").checked); } }),
-      h("div", h("b", m.label), h("div.dim.small", m.note))));
-    const gpuOk = "gpu" in navigator;
-    const gpu = h("input", { type: "checkbox", checked: false, disabled: !gpuOk });
     const ready = this.envCache && this.mics.length;
+    const C = this.localChoices();
     return h("div.local-panel",
       h("h3", "Transcribe automatically"),
       h("p", "Turns the speech into text with the exact timing of every word, right here on this computer. Your recording never leaves your device."),
       h("p.dim", "The first time, the speech recognizer is downloaded and kept for next time. Long episodes take a while; you can keep editing meanwhile."),
-      h("div.choices", cards),
-      h("label.check" + (gpuOk ? "" : ".disabled"), gpu, gpuOk ? " Use the graphics card (faster on most computers)" : " Graphics card: not available in this browser"),
-      lang,
-      h("div.row", h("button.primary", { disabled: !ready, onclick: () => this.startLocal({ model, gpu: gpu.checked, language: $("#local-lang")?.value.trim() || "", resume: !!L && L.model === model }) }, L && !L.done && L.model === model ? "Continue" : "Start transcribing")),
+      ...C.els,
+      h("div.row", h("button.primary", { disabled: !ready, onclick: () => this.startLocal({ ...C.value(), resume: true }) }, "Start transcribing")),
       !ready ? h("p.dim", "Reading the sound first (see the timeline)…") : null);
   }
 
-  async startLocal({ model, gpu = false, language = "", resume = false }) {
+  /** the automatic transcript once more, with another language or quality */
+  async redoLocal() {
+    if (this.localJob?.running) return;
+    const C = this.localChoices();
+    const go = await dialog({
+      title: "Make the automatic transcript again?",
+      body: [h("p", "Your cuts stay. Spelling fixes and “Keep” decisions made in this transcript are dropped, because its words change."), ...C.els],
+      buttons: [{ label: "Cancel", value: false }, { label: "Start transcribing", value: true, primary: true }],
+    });
+    if (go) this.startLocal({ ...C.value(), resume: false });
+  }
+
+  async startLocal({ model, gpu = false, language = AUTO, resume = false }) {
     if (this.localJob?.running) return;
     if (!this.envCache) { toast("Wait a moment until the sound is read."); return; }
+    try { localStorage.setItem("psl.language", language); } catch { /* storage off */ }
     const T = this.project.transcripts;
-    if (!resume || !T.local || T.local.model !== model) {
-      if (T.local?.words?.length) this.edit.fixes = this.edit.fixes.filter((f) => f.t !== "local");
-      T.local = { model, words: [], next: 0, done: false };
+    // carries on only with the same recognizer and language. (A half-made one from an older version whose language isn't
+    // known starts over: what it has so far was written as English, whatever was spoken.)
+    const known = T.local?.language || (languageOf(T.local) === "en" ? "en" : null);
+    if (!resume || !T.local || T.local.model !== model || known !== language) {
+      if (T.local?.words?.length) {
+        this.edit.fixes = this.edit.fixes.filter((f) => f.t !== "local");
+        for (const sid of Object.keys(this.edit.sugg)) if (sid.startsWith("local:")) delete this.edit.sugg[sid];
+      }
+      T.local = { model, language, words: [], next: 0, done: false };
     }
     const st = T.local;
     // the voices are evened out first (as the automatic volume does), or a quiet mic is too faint to recognise
@@ -1549,6 +1594,11 @@ class App {
       this.updateBanner(); this.updateStatus();
     });
     job.on("note", (m) => toast(m, { ms: 6000 }));
+    job.on("language", (l) => {
+      this.log("local-language", l);
+      toast(`The recording ${l.sure >= 0.6 ? "is" : "seems to be"} in ${languageName(l.language)}. If that's wrong, press Stop, then “Start over…” to choose it yourself.`, { ms: 7000 });
+      this.save();
+    });
     job.on("progress", (p) => {
       if (p.added?.length) this.localSpeakers(p.added);
       this.localProgress = p;
@@ -2105,6 +2155,7 @@ class App {
               h("p", "A recording that was stopped and started again is one lane: each take sits where it happened in the conversation. Right-click a take to move it.")),
             sec("Cameras", h("p", "Under the video: Auto shows whoever is talking, Side by side shows everyone, or pick one person. With a part selected, the buttons change only that part."),
               h("p", "A camera that was started earlier or later than the sound is lined up by itself when you first open the files. To do it again, or to move a camera by hand, right-click its lane.")),
+            sec("Automatic transcript", h("p", "Transcript ▸ Automatic turns the speech into text. Choose the language spoken in the recording first, or let the app detect it. If it picked the wrong one, “Make it again…” above the transcript lets you choose again; your cuts stay.")),
             sec("Spelling and captions", h("p", "Double-click a word to fix its spelling; the captions follow. ", k("captions"), " turns captions on or off, and Aa changes how they look.")),
             sec("Saving and exporting", h("p", "Your work is saved in this browser as you go. Export (top right) makes the finished video with all of it applied."))),
           h("div",

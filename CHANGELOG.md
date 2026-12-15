@@ -3,6 +3,28 @@
 Podcast Studio Lite uses [semantic versioning](https://semver.org): the version is shown on the start screen, in
 Settings and in Help, and written into every exported file.
 
+## 1.4.0 (2026-12-14)
+
+New
+- **Russian, and about a hundred other languages, in the automatic transcript.** Pick the language spoken in the
+  recording from a list (it's remembered for next time), or let the app detect it. Outside English it starts with the
+  more accurate recognizer; the smaller one is there when speed matters more.
+- **Make it again…** above a finished automatic transcript, and **Start over…** on a half-finished one, let you choose
+  another language or quality. Your cuts stay.
+- Suggestions know Russian: sounds of hesitation (э, эм, ммм), stutters (п-понял), and filler phrases (ну, вот, как бы,
+  так сказать, короче, значит…) where they're set apart from the sentence. Words said twice on purpose ("да, да",
+  "очень, очень") are left alone.
+
+Fixed
+- With the language left empty ("detect it"), a recording in another language came out translated into English instead
+  of written down in its own. The app now works the language out from the first pieces with speech, and says which one
+  it is.
+- "Continue" after stopping had forgotten the language.
+- "Transcribing… Stop" stayed above a transcript that was already finished, until the next change.
+- New automatic transcripts keep words with a hyphen in one piece ("well-known", "что-то"; they were split in two), and
+  a closing quote mark stays with its word.
+- The sizes shown for the download are right for the graphics card too (it needs bigger files).
+
 ## 1.3.5 (2026-12-14)
 
 Fixed

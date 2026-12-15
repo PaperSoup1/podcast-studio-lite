@@ -69,7 +69,7 @@ export function projectData(A) {
     arranged: A.project.arranged || null,
     transcripts: {
       uploaded: U ? { name: U.name, cues: U.cues?.length || 0, cueList: (U.cues || []).map((c) => [c.a, c.b, c.text, c.spk ?? null]), fit: U.fit || null, words: packWords(U.words) } : null,
-      local: T.local?.words?.length ? { model: T.local.model, device: T.local.device, done: !!T.local.done, words: packWords(T.local.words) } : null,
+      local: T.local?.words?.length ? { model: T.local.model, language: T.local.language || null, device: T.local.device, done: !!T.local.done, words: packWords(T.local.words) } : null,
     },
     wordFormat: "[start_ms, end_ms, word, speaker (person index), timing: e = shared out over the line's time, w = the imported transcript's own word times, f = fitted (older versions), r = from the automatic transcript, i = in between, l = automatic transcript]",
     active: A.activeT,

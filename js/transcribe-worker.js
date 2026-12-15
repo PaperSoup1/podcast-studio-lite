@@ -2,6 +2,7 @@
 // smooth. The recognizer is downloaded once and cached by the browser; the audio never leaves the computer.
 const TF_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js";
 
+let tf = null;
 let asr = null;
 let multilingual = false;
 
@@ -9,11 +10,27 @@ let multilingual = false;
 const DOWNLOAD = "The speech recognizer couldn't be downloaded. Check the internet connection and try again.";
 const plain = (err) => { const s = String(err?.message || err); return /fetch|network|load failed|locate file|404|503/i.test(s) ? DOWNLOAD : s; };
 
+/**
+ * Which language a piece of sound is in: the recognizer's own first guess, {code: how sure}, best five. The library has
+ * no language detection: when it isn't told the language it takes English, and any other language comes out as made-up
+ * English. So it's always told.
+ */
+async function guessLanguage(audio) {
+  const g = asr.model.generation_config;
+  const { input_features } = await asr.processor(audio);
+  const start = new tf.Tensor("int64", BigInt64Array.of(BigInt(g.decoder_start_token_id)), [1, 1]);
+  const { logits } = await asr.model({ input_features, decoder_input_ids: start });
+  const row = logits.data.subarray(logits.data.length - logits.dims.at(-1));
+  const L = Object.entries(g.lang_to_id).map(([token, id]) => [token.replace(/[<|>]/g, ""), Number(row[id])]);
+  const top = Math.max(...L.map((x) => x[1]));
+  const p = L.map(([code, v]) => [code, Math.exp(v - top)]), sum = p.reduce((s, x) => s + x[1], 0);
+  return Object.fromEntries(p.map(([code, v]) => [code, v / sum]).sort((a, b) => b[1] - a[1]).slice(0, 5));
+}
+
 self.onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === "load") {
-      let tf;
       try { tf = await import(TF_URL); } catch (err) { console.warn(err); throw new Error(DOWNLOAD); }
       const { pipeline, env } = tf;
       env.allowLocalModels = false;
@@ -56,9 +73,13 @@ self.onmessage = async (e) => {
       self.postMessage({ type: "ready" });
       return;
     }
+    if (m.type === "language") {
+      self.postMessage({ type: "result", id: m.id, guess: multilingual ? await guessLanguage(m.audio) : { en: 1 } });
+      return;
+    }
     if (m.type === "run") {
       const opts = { return_timestamps: "word" };
-      if (multilingual) { opts.task = "transcribe"; if (m.language) opts.language = m.language; }
+      if (multilingual) { opts.task = "transcribe"; opts.language = m.language; }
       const out = await asr(m.audio, opts);
       self.postMessage({ type: "result", id: m.id, chunks: out.chunks || [], text: out.text || "" });
     }

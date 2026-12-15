@@ -1,6 +1,6 @@
 # Podcast Studio Lite
 
-**Version 1.3.5** · [What's new](CHANGELOG.md)
+**Version 1.4.0** · [What's new](CHANGELOG.md)
 
 A podcast editor that runs in your browser. Drop in the recording, cut by the words in the transcript, fine-tune
 every cut by ear, balance the voices, and export the finished video with captions. Your files never leave your
@@ -55,7 +55,8 @@ or the whole folder they're in (folders inside it count too).
 - **Fine-tune a cut.** Double-click a cut or press <kbd>R</kbd>. You see the sound right before and after it, move
   each edge in 5 ms, 1 ms or one-frame steps, and play the join until it sounds natural.
 - **Suggestions.** Fillers (um, uh), repeated words, "you know", stutters and long pauses are listed for you to cut
-  or keep, one by one or all at once. Nothing is cut without you.
+  or keep, one by one or all at once. Nothing is cut without you. Fillers are known in English and Russian (э, ну, вот,
+  как бы); repeated words and pauses are found in every language.
 - **Automatic volume.** Each voice is brought to the same loudness, with a limiter so nothing clips. Every mic keeps
   its own slider on top of that (Settings turns the automatic part off).
 - **Voice cleanup.** Each mic gets a rumble filter, is turned down between that person's phrases (less hiss, less
@@ -87,9 +88,12 @@ Your work is also saved in this browser as you go: the start screen lists recent
 
 ## Automatic transcript (optional)
 
-The **Automatic** tab writes a transcript with the exact timing of every word, on your computer. The first time,
-the browser downloads a speech recognizer (40 to 250 MB, depending on the quality you pick) and keeps it for next
-time. Long episodes take a while; you can keep editing meanwhile.
+The **Automatic** tab writes a transcript with the exact timing of every word, on your computer. Pick the language
+spoken in the recording (English, Russian, Spanish and about a hundred more), or let the app detect it. The first time,
+the browser downloads a speech recognizer (40 to 250 MB, depending on the language and the quality you pick; up to
+590 MB to run on the graphics card, which is faster on most computers) and keeps it for next time. Long episodes take
+a while; you can keep editing meanwhile. Wrong language, or too many mistakes? **Make it again…** above the transcript
+lets you choose again, and your cuts stay.
 
 ## Privacy
 

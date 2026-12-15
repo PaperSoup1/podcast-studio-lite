@@ -189,6 +189,30 @@ Deno.test("suggestions", () => {
   assertEquals(findSuggestions(W, "r").map((s) => s.sid).join(), S.map((s) => s.sid).join());
 });
 
+/** "text" -> what is suggested: ["reason: words", ...] (0.05 s between words, "//" = a 0.6 s pause) */
+function suggested(txt) {
+  let t = 0;
+  const W = [];
+  for (const w of txt.split(/\s+/)) { if (w === "//") { t += 0.55; continue; } W.push({ w, s: t, e: t + 0.35, spk: 0 }); t += 0.4; }
+  return findSuggestions(W, "r").filter((s) => s.reason !== "pause").map((s) => `${s.reason}: ${W.slice(s.i0, s.i1 + 1).map((x) => x.w).join(" ")}`);
+}
+
+Deno.test("suggestions in Russian: hesitations, filler phrases, stutters and repeats", () => {
+  assertEquals(suggested("Э, ну вот, э-э, эм, ммм... поехали, а я остался."), ["filler: Э,", "phrase: ну вот,", "filler: э-э,", "filler: эм,", "filler: ммм..."]);
+  assertEquals(suggested("Ну, я думаю, это как бы хорошо."), ["phrase: Ну,"]);
+  assertEquals(suggested("Мы как бы приехали, так сказать, отдыхать."), ["phrase: как бы", "phrase: так сказать,"]);
+  assertEquals(suggested("Вот, это самое, мы приехали."), ["phrase: Вот,", "phrase: это самое,"]);
+  assertEquals(suggested("Он п-п-понял, по-посмотрим."), ["stutter: п-п-понял,", "stutter: по-посмотрим."]);
+  assertEquals(suggested("И я я думаю, что мы мы поедем."), ["repeat: я", "repeat: мы"]);
+  // without punctuation a pause on both sides sets a word apart
+  assertEquals(suggested("мы приехали // значит // вечером"), ["phrase: значит"]);
+});
+
+Deno.test("suggestions in Russian: the same words used for real are left alone", () => {
+  for (const t of ["Это самое важное, что я хотел сказать.", "Как бы то ни было, мы едем.", "Я боюсь, как бы не опоздать.", "Можно так сказать.", "Путь стал короче и типа такого.",
+    "Это значит, что цена ниже.", "Он сказал: «Вот дом, а вот и сад».", "Да, да, очень очень хорошо.", "Да-да, еле-еле, вот-вот, чуть-чуть.", "Во-первых, по-моему, кое-кто из-за угла.", "А я остался."]) assertEquals(suggested(t), [], t);
+});
+
 Deno.test("merge intervals", () => {
   assertEquals(mergeIntervals([[3, 4], [1, 2], [1.5, 2.5], [4, 5]]), [[1, 2.5], [3, 5]]);
 });

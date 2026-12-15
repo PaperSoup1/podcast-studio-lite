@@ -45,7 +45,7 @@ Times are **seconds on the original (uncut) timeline** unless a field name says 
 | `sync` | the automatic lining up (1.1.0 and later), or `null`: `{at, cams: {id: {lag, r, z, ratio, overlap, sure, applied, undone}}}`. `lag` is the shift found (seconds), `r` the correlation of the two loudness curves at that shift, `z` and `ratio` how clearly it beat every other shift, `sure` whether that was clear enough to act on, `applied` whether the camera was moved (false when it was already in place), `undone` when the move was undone; `none: true` when the camera had no sound to compare. The newest check of each camera is kept |
 | `arranged` | placing the takes in time (1.2.0 and later), or `null`: `{at, mics: {id: [{file, offset, how, snap, sure, r, undone}]}}`. `how` is `sound` (matched to the other mics' sound), `turns` (matched to who speaks when, and the transcript) or `order` (couldn't tell: after the take before it, in file-name order); `snap` says whether it was put at the `start`, the `end` or right `after` the take before; `r` is the match found |
 | `transcripts.uploaded` | the imported transcript: `{name, cues, cueList, fit, words}`; `cueList` rows are `[start, end, text, speaker]` |
-| `transcripts.local` | the automatic transcript: `{model, device, done, words}` |
+| `transcripts.local` | the automatic transcript: `{model, language, device, done, words}`; `language` is the code of the language it's in, like `"ru"` (1.4.0 and later), or `null` |
 | `wordFormat` | `words` rows are `[start_ms, end_ms, word, speaker, timing]`. Timing: `e` shared out over the caption line's time, `w` the imported transcript's own word times (1.2.0 and later), `r` taken from the automatic transcript, `i` in between, `l` automatic transcript, `f` fitted (older versions) |
 | `active` | the transcript that word numbers refer to: `"uploaded"` or `"local"` |
 | `edit` | the edit itself (below) |
@@ -90,7 +90,7 @@ Each event is `{s, t, k, …}`: `s` the sitting number, `t` ms since that sittin
 - **words:** `fix-open`, `fix`, `fix-cancel`, `sugg` (`d`: cut / keep / reopen), `sugg-panel`, `find`, `tab`,
   `note`, `import-transcript`, `align`, `fit`
 - **playback:** `play`, `pause`, `seek`, `scrub`, `goto-cut`, `mode`, `rate`, `ended`, `glitch`, `follow`
-- **app:** `open`, `close`, `peaks`, `local-start`, `local-finished`, `local-failed`, `local-stop`, `setting`,
+- **app:** `open`, `close`, `peaks`, `local-start`, `local-language` (the language it heard), `local-finished`, `local-failed`, `local-stop`, `setting`,
   `keys`, `shortcuts`, `snap`, `tl-view`, `zoom`, `zoom-fit`, `lane-h`, `split-panels`, `captions-style`,
   `export-start`, `export`, `export-cancel`, `export-failed`, `rename`, `help`, `undo`, `redo`, `hidden`,
   `visible`
